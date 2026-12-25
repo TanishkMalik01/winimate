@@ -2,6 +2,7 @@
 
 mod platform;
 mod settings_ui;
+mod ui_widgets;
 
 use std::path::PathBuf;
 use winimate_core::Config;

@@ -5,6 +5,7 @@ struct Uniforms {
     style_a: vec4<f32>,
     style_b: vec4<f32>,
     style_c: vec4<f32>,
+    origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -21,12 +22,13 @@ struct MeshIn {
 struct MeshOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) params: vec4<f32>,
+    @location(1) world_px: vec2<f32>,
 };
 
 fn to_clip(px: vec2<f32>, z: f32) -> vec4<f32> {
-    let ndc_x = (px.x * u.viewport.z) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (px.y * u.viewport.w) * 2.0;
+    let local = px - u.origin.xy;
+    let ndc_x = (local.x * u.viewport.z) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (local.y * u.viewport.w) * 2.0;
     return vec4<f32>(ndc_x, ndc_y, clamp(0.5 - z * 0.25, 0.0, 1.0), 1.0);
 }
 
@@ -47,28 +49,31 @@ fn vnoise(p: vec2<f32>) -> f32 {
     );
 }
 
+// Fallback single-pass smoke shader used only if Rgba16Float fluid targets are unsupported.
 @vertex
 fn vs_mesh(in: MeshIn) -> MeshOut {
     var out: MeshOut;
     out.clip_pos = to_clip(in.pos.xy, in.pos.z);
     out.uv = in.uv;
-    out.params = in.params;
+    out.world_px = in.pos.xy;
     return out;
 }
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
-    let dissolve = in.params.y;
-    let seed = in.params.w;
-    let n = vnoise(in.uv * 7.0 + vec2<f32>(seed, u.timing.y * 0.8));
-    let mask = 1.0 - smoothstep(dissolve - 0.22, dissolve + 0.12, n * 0.65 + (1.0 - in.uv.y) * 0.35);
-    let base = textureSample(win_tex, win_samp, in.uv);
-    let haze = mix(base.rgb, vec3<f32>(0.78, 0.80, 0.82), dissolve * 0.55);
-    let alpha = base.a * in.params.x * mask;
-    if (alpha < 0.01) {
+    let wuv = (in.world_px - u.window_rect.xy) / max(u.window_rect.zw, vec2<f32>(1.0));
+    let smoke_amt = u.style_b.y;
+    let fade = u.style_b.w;
+    let n = vnoise(wuv * 6.0 + vec2<f32>(u.timing.w * 10.0, u.timing.y * 1.1));
+    let inside = step(0.0, wuv.x) * step(wuv.x, 1.0) * step(0.0, wuv.y) * step(wuv.y, 1.0);
+    let base = textureSampleLevel(win_tex, win_samp, clamp(wuv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * inside;
+    let mask = 1.0 - smoothstep(smoke_amt - 0.25, smoke_amt + 0.15, n * 0.65 + (1.0 - wuv.y) * 0.35);
+    let haze = mix(base.rgb, vec3<f32>(0.72, 0.74, 0.76), smoke_amt * 0.55);
+    let a = base.a * mask * fade;
+    if (a < 0.01) {
         discard;
     }
-    return vec4<f32>(haze * alpha, alpha);
+    return vec4<f32>(haze * a, a);
 }
 
 struct PartIn {
@@ -78,42 +83,12 @@ struct PartIn {
     @location(3) extra: vec4<f32>,
 };
 
-struct PartOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local_uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) seed: f32,
-};
-
 @vertex
-fn vs_particle(@builtin(vertex_index) vid: u32, in: PartIn) -> PartOut {
-    var corners = array<vec2<f32>, 4>(
-        vec2<f32>(-0.5, -0.5),
-        vec2<f32>(0.5, -0.5),
-        vec2<f32>(-0.5, 0.5),
-        vec2<f32>(0.5, 0.5),
-    );
-    let c = corners[vid];
-    let ang = in.vel_rot.z;
-    let ca = cos(ang);
-    let sa = sin(ang);
-    let rot_c = vec2<f32>(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
-    let px = in.pos_size.xy + rot_c * in.pos_size.zw;
-    var out: PartOut;
-    out.clip_pos = to_clip(px, 0.4);
-    out.local_uv = c * 2.0;
-    out.color = in.color;
-    out.seed = in.extra.y;
-    return out;
+fn vs_particle(@builtin(vertex_index) _vid: u32, _in: PartIn) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(2.0, 2.0, 0.0, 1.0);
 }
 
 @fragment
-fn fs_particle(in: PartOut) -> @location(0) vec4<f32> {
-    let d = length(in.local_uv);
-    if (d > 1.0) {
-        discard;
-    }
-    let wisp = vnoise(in.local_uv * 2.4 + vec2<f32>(in.seed * 10.0, u.timing.y * 0.5));
-    let falloff = pow(1.0 - d, 1.8) * (0.65 + 0.5 * wisp);
-    return in.color * falloff;
+fn fs_particle() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }

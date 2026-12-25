@@ -1,42 +1,30 @@
-use glam::Vec2;
-
 use crate::config::SmokeConfig;
 use crate::effect::{
-    EffectFrameData, EffectUniforms, MeshVertex, ParticleInstance, Phase, ShaderKind, WindowEffect,
-    WindowRect,
+    EffectFrameData, EffectUniforms, MeshVertex, Phase, ShaderKind, WindowEffect, WindowRect,
 };
 use crate::effects::{build_grid_indices, smoothstep};
 use crate::rng::Rng;
 
-const COLS: usize = 24;
-const ROWS: usize = 18;
+const CLOSE_RESIDUAL_SECONDS: f32 = 0.55;
 
-struct Wisp {
-    pos: Vec2,
-    vel: Vec2,
-    life: f32,
-    max_life: f32,
-    size: f32,
-    rot: f32,
-    tone: f32,
-}
-
-/// Curl-advected window dissolve with buoyant billowing smoke wisps.
+/// Transition state matching Hyprimate's Apache-2.0 `Smoke.cpp` that drives
+/// the multi-pass GPU Eulerian fluid simulation inside `winimate-render`.
 pub struct SmokeEffect {
     phase: Phase,
     rect: WindowRect,
+    domain: WindowRect,
     duration: f32,
     elapsed: f32,
-    seed_f: f32,
+    residual: f32,
+    seed: f32,
+    origin_uv: [f32; 2],
     strength: f32,
     turbulence: f32,
+    trail: f32,
     density: f32,
-    rng: Rng,
+    variation: f32,
     vertices: Vec<MeshVertex>,
     indices: Vec<u32>,
-    wisps: Vec<Wisp>,
-    particles: Vec<ParticleInstance>,
-    spawn_acc: f32,
 }
 
 impl SmokeEffect {
@@ -50,80 +38,63 @@ impl SmokeEffect {
         } as f32
             / 1000.0;
 
-        let mut effect = Self {
+        let pad_x = (rect.w.min(rect.h) * 0.42).clamp(110.0, 240.0);
+        let pad_top = (rect.w.min(rect.h) * 0.58).clamp(150.0, 320.0);
+        let pad_bottom = (rect.w.min(rect.h) * 0.36).clamp(90.0, 200.0);
+        let domain = rect.expanded(pad_x, pad_top, pad_bottom);
+
+        let variation = cfg.variation.clamp(0.0, 1.0);
+        let seed_f = rng.range(0.0, 1.0) * variation;
+        let ox = 0.5 + (rng.range(-0.28, 0.28)) * variation;
+        let oy = 0.5 + (rng.range(-0.22, 0.22)) * variation;
+
+        let vertices = vec![
+            MeshVertex {
+                pos: [domain.x, domain.y, 0.0],
+                _pad0: 0.0,
+                uv: [0.0, 0.0],
+                normal_xy: [0.0, 0.0],
+                params: [0.0, 0.0, 0.0, seed_f],
+            },
+            MeshVertex {
+                pos: [domain.x + domain.w, domain.y, 0.0],
+                _pad0: 0.0,
+                uv: [1.0, 0.0],
+                normal_xy: [0.0, 0.0],
+                params: [1.0, 0.0, 0.0, seed_f],
+            },
+            MeshVertex {
+                pos: [domain.x, domain.y + domain.h, 0.0],
+                _pad0: 0.0,
+                uv: [0.0, 1.0],
+                normal_xy: [0.0, 0.0],
+                params: [0.0, 1.0, 0.0, seed_f],
+            },
+            MeshVertex {
+                pos: [domain.x + domain.w, domain.y + domain.h, 0.0],
+                _pad0: 0.0,
+                uv: [1.0, 1.0],
+                normal_xy: [0.0, 0.0],
+                params: [1.0, 1.0, 0.0, seed_f],
+            },
+        ];
+
+        Self {
             phase,
             rect,
+            domain,
             duration: duration.max(0.15),
             elapsed: 0.0,
-            seed_f: rng.range(0.0, 50.0),
-            strength: cfg.strength.clamp(0.0, 2.0),
-            turbulence: cfg.turbulence.clamp(0.0, 2.0),
-            density: cfg.density.clamp(0.1, 2.0),
-            rng,
-            vertices: Vec::with_capacity((COLS + 1) * (ROWS + 1)),
-            indices: build_grid_indices(COLS, ROWS),
-            wisps: Vec::with_capacity(260),
-            particles: Vec::with_capacity(260),
-            spawn_acc: 0.0,
-        };
-        effect.rebuild(0.0);
-        effect
-    }
-
-    fn curl_offset(&self, u: f32, v: f32, amt: f32) -> Vec2 {
-        let t = self.elapsed * 2.2 + self.seed_f;
-        let dx = (v * 7.5 + t).sin() * 0.65 + (u * 13.0 - t * 1.4).cos() * 0.35;
-        let dy = (u * 6.5 - t * 0.9).cos() * 0.65 - (v * 11.0 + t).sin() * 0.35;
-        let rise = -amt * 48.0 * self.strength;
-        Vec2::new(
-            dx * 34.0 * amt * self.turbulence,
-            dy * 24.0 * amt * self.turbulence + rise,
-        )
-    }
-
-    fn rebuild(&mut self, progress: f32) {
-        self.vertices.clear();
-        let closing = self.phase.is_closing();
-        let dissolve = if closing { progress } else { 1.0 - progress };
-
-        for gy in 0..=ROWS {
-            let v = gy as f32 / ROWS as f32;
-            for gx in 0..=COLS {
-                let u = gx as f32 / COLS as f32;
-                let amt = dissolve * dissolve * (0.4 + 0.6 * (1.0 - v));
-                let offset = self.curl_offset(u, v, amt);
-                let alpha = (1.0 - smoothstep(0.08, 0.95, dissolve)).clamp(0.0, 1.0);
-                self.vertices.push(MeshVertex {
-                    pos: [
-                        self.rect.x + u * self.rect.w + offset.x,
-                        self.rect.y + v * self.rect.h + offset.y,
-                        0.0,
-                    ],
-                    _pad0: 0.0,
-                    uv: [u, v],
-                    normal_xy: [offset.x * 0.01, offset.y * 0.01],
-                    params: [alpha, dissolve, 0.0, self.seed_f],
-                });
-            }
-        }
-
-        self.particles.clear();
-        for wisp in &self.wisps {
-            let t = (wisp.life / wisp.max_life).clamp(0.0, 1.0);
-            let env = smoothstep(0.0, 0.22, t) * (1.0 - smoothstep(0.45, 1.0, t));
-            let a = (env * 0.42 * self.density).clamp(0.0, 0.65);
-            let lum = wisp.tone;
-            self.particles.push(ParticleInstance {
-                pos_size: [
-                    wisp.pos.x,
-                    wisp.pos.y,
-                    wisp.size * (0.85 + t * 1.15),
-                    wisp.size * (0.85 + t * 1.15),
-                ],
-                vel_rot: [wisp.vel.x, wisp.vel.y, wisp.rot + t * 0.8, 0.0],
-                color: [lum * a, lum * a, (lum * 1.04).min(1.0) * a, a],
-                extra: [t, wisp.tone, 0.0, 0.0],
-            });
+            residual: if closing { CLOSE_RESIDUAL_SECONDS } else { 0.2 },
+            seed: seed_f,
+            origin_uv: [ox, oy],
+            strength: cfg.strength.clamp(0.0, 1.5),
+            turbulence: cfg.turbulence.clamp(0.0, 1.0),
+            trail: cfg.trail.clamp(0.0, 1.0),
+            density: cfg.density.clamp(0.25, 2.0),
+            variation,
+            vertices,
+            indices: build_grid_indices(1, 1),
         }
     }
 }
@@ -140,72 +111,65 @@ impl WindowEffect for SmokeEffect {
     fn step(&mut self, dt_sec: f32) -> bool {
         let dt = dt_sec.clamp(0.0, 0.05);
         self.elapsed += dt;
-        let p = self.progress();
-
-        if p < 0.88 {
-            let rate = 110.0 * self.density * (1.0 - p * 0.55);
-            self.spawn_acc += rate * dt;
-            while self.spawn_acc >= 1.0 && self.wisps.len() < 240 {
-                self.spawn_acc -= 1.0;
-                let u = self.rng.next_f32();
-                let v = self.rng.next_f32();
-                let base_size = (self.rect.w.min(self.rect.h) * self.rng.range(0.09, 0.22))
-                    .clamp(36.0, 180.0);
-                self.wisps.push(Wisp {
-                    pos: Vec2::new(self.rect.x + u * self.rect.w, self.rect.y + v * self.rect.h),
-                    vel: Vec2::new(
-                        self.rng.range(-48.0, 48.0) * self.turbulence,
-                        -self.rng.range(45.0, 155.0) * self.strength,
-                    ),
-                    life: 0.0,
-                    max_life: self.rng.range(0.45, 0.95),
-                    size: base_size,
-                    rot: self.rng.range(0.0, std::f32::consts::TAU),
-                    tone: self.rng.range(0.70, 0.90),
-                });
-            }
+        if self.elapsed >= self.duration {
+            self.residual = (self.residual - dt).max(0.0);
         }
-
-        for wisp in &mut self.wisps {
-            wisp.life += dt;
-            let swirl = (wisp.pos.y * 0.015 + self.elapsed * 3.0 + self.seed_f).sin()
-                * 85.0
-                * self.turbulence;
-            wisp.vel.x += swirl * dt;
-            wisp.vel *= 1.0 - (0.9 * dt).min(0.35);
-            wisp.pos += wisp.vel * dt;
-        }
-        self.wisps.retain(|w| w.life < w.max_life);
-
-        self.rebuild(p);
-        self.elapsed < self.duration || !self.wisps.is_empty()
+        self.elapsed < self.duration || self.residual > 0.0
     }
 
     fn progress(&self) -> f32 {
         (self.elapsed / self.duration).clamp(0.0, 1.0)
     }
 
+    fn bounds(&self) -> WindowRect {
+        self.domain
+    }
+
     fn frame_data(&self, viewport_w: f32, viewport_h: f32) -> EffectFrameData<'_> {
         let vw = viewport_w.max(1.0);
         let vh = viewport_h.max(1.0);
+        let p = self.progress();
+        let closing = self.phase.is_closing();
+        let residual_max = if closing { CLOSE_RESIDUAL_SECONDS } else { 0.2 };
+        let res_ratio = (self.residual / residual_max).clamp(0.0, 1.0);
+
+        // `smoke`: 0 = crisp solid window, 1 = fully converted into fluid smoke.
+        let smoke_amt = if closing {
+            smoothstep(0.0, 0.85, p)
+        } else {
+            1.0 - smoothstep(0.0, 0.92, p)
+        };
+        let fade = if self.elapsed < self.duration {
+            1.0
+        } else {
+            smoothstep(0.0, 0.55, res_ratio)
+        };
+        let presence = if closing {
+            if self.elapsed < self.duration {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        };
+        // Window center offset to fluid-domain UV bounds passed inside style_c/origin.
+        let order = if closing { 1.0 } else { -1.0 };
+
         EffectFrameData {
             shader: ShaderKind::Smoke,
             uniforms: EffectUniforms {
                 viewport: [vw, vh, 1.0 / vw, 1.0 / vh],
                 window_rect: [self.rect.x, self.rect.y, self.rect.w, self.rect.h],
-                timing: [
-                    self.progress(),
-                    self.elapsed,
-                    if self.phase.is_closing() { 1.0 } else { 0.0 },
-                    self.seed_f,
-                ],
-                style_a: [self.strength, self.turbulence, self.density, 0.0],
-                style_b: [0.0; 4],
-                style_c: [0.0; 4],
+                timing: [p, self.elapsed, if closing { 1.0 } else { 0.0 }, self.seed],
+                style_a: [self.strength, self.turbulence, self.trail, self.density],
+                style_b: [self.variation, smoke_amt, presence, fade],
+                style_c: [self.origin_uv[0], self.origin_uv[1], order, res_ratio],
+                origin: [self.domain.x, self.domain.y, self.domain.w, self.domain.h],
             },
             vertices: &self.vertices,
             indices: &self.indices,
-            particles: &self.particles,
+            particles: &[],
         }
     }
 }

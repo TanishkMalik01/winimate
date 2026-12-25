@@ -1,26 +1,157 @@
-use std::num::NonZeroIsize;
+use std::ptr;
 
+use winimate_core::WindowRect;
+use winimate_render::{DrawItem, WinimateRenderer};
 use windows::core::{w, HRESULT};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WNDCLASSW,
+    ShowWindow, UpdateLayeredWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use winimate_render::{DrawItem, WinimateRenderer};
 
-/// Click-through topmost virtual-desktop overlay backed by a premultiplied-alpha wgpu surface.
-pub struct OverlayWindow {
-    hwnd: HWND,
-    origin_x: f32,
-    origin_y: f32,
+const BUCKET_PX: u32 = 64;
+const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+
+struct DibBuffer {
+    hdc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    width: u32,
+}
+
+impl DibBuffer {
+    fn new(width: u32, height: u32) -> Result<Self, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err("GetDC(None) failed".to_string());
+            }
+            let hdc = CreateCompatibleDC(Some(screen_dc));
+            let _ = ReleaseDC(None, screen_dc);
+            if hdc.is_invalid() {
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down rows matching GPU texture origin
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(hdc);
+                return Err("CreateDIBSection returned null pixel buffer".to_string());
+            }
+            let old_obj = SelectObject(hdc, bitmap.into());
+            Ok(Self {
+                hdc,
+                bitmap,
+                old_obj,
+                bits: bits as *mut u8,
+                width: w,
+            })
+        }
+    }
+}
+
+impl Drop for DibBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old_obj);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+struct OffscreenTarget {
     width: u32,
     height: u32,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    padded_bpr: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+    dib: DibBuffer,
+}
+
+impl OffscreenTarget {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.max(64);
+        let h = height.max(64);
+        let raw_bpr = w * 4;
+        let padded_bpr = raw_bpr.div_ceil(ROW_ALIGN) * ROW_ALIGN;
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("winimate_overlay_offscreen"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("winimate_overlay_readback"),
+            size: (padded_bpr as u64) * (h as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let dib = DibBuffer::new(w, h)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            padded_bpr,
+            texture,
+            view,
+            staging,
+            dib,
+        })
+    }
+}
+
+/// Click-through, topmost virtual-desktop overlay backed by an offscreen `wgpu` target
+/// committed through Win32 `UpdateLayeredWindow` (`AC_SRC_ALPHA`).
+/// Guaranteed true per-pixel transparency on DX12, Vulkan, GL, WARP, and VMs.
+pub struct OverlayWindow {
+    hwnd: HWND,
+    desktop: WindowRect,
     renderer: WinimateRenderer,
+    target_format: wgpu::TextureFormat,
+    swizzle_rb: bool,
+    offscreen: Option<OffscreenTarget>,
     visible: bool,
 }
 
@@ -34,34 +165,54 @@ impl OverlayWindow {
                 GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480),
             )
         };
+        let desktop = WindowRect::new(vx as f32, vy as f32, vw as f32, vh as f32, 1.0);
+        let hwnd = create_overlay_hwnd(vx, vy, 64, 64)?;
 
-        let hwnd = create_overlay_hwnd(vx, vy, vw, vh)?;
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..Default::default()
         });
 
-        let mut raw_win =
-            wgpu::rwh::Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("null HWND")?);
-        let hinst = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())? };
-        raw_win.hinstance = NonZeroIsize::new(hinst.0 as isize);
-        let display = wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new());
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: display,
-            raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(raw_win),
-        };
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(target)
-                .map_err(|e| e.to_string())?
-        };
-
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
+            compatible_surface: None,
             force_fallback_adapter: false,
         }))
-        .ok_or("No compatible GPU adapter for wgpu overlay")?;
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+        })
+        .ok_or("No compatible GPU/software adapter for wgpu overlay")?;
+
+        let info = adapter.get_info();
+        let bgra_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
+        let (target_format, swizzle_rb) = if bgra_feats
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
+        {
+            (wgpu::TextureFormat::Bgra8Unorm, false)
+        } else {
+            (wgpu::TextureFormat::Rgba8Unorm, true)
+        };
+
+        let float_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        let enable_float_fluid = float_feats
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
+            && float_feats
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+
+        log::info!(
+            "Overlay adapter: {} ({:?}), target={:?}, fluid_smoke={}",
+            info.name,
+            info.backend,
+            target_format,
+            enable_float_fluid
+        );
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -74,55 +225,29 @@ impl OverlayWindow {
         ))
         .map_err(|e| e.to_string())?;
 
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let alpha_mode = if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-        {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else {
-            caps.alpha_modes[0]
-        };
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: vw as u32,
-            height: vh as u32,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
-
-        let renderer = WinimateRenderer::new(device, queue, format);
+        let renderer = WinimateRenderer::new(device, queue, target_format, enable_float_fluid);
 
         Ok(Self {
             hwnd,
-            origin_x: vx as f32,
-            origin_y: vy as f32,
-            width: vw as u32,
-            height: vh as u32,
-            surface,
-            config,
+            desktop,
             renderer,
+            target_format,
+            swizzle_rb,
+            offscreen: None,
             visible: false,
         })
     }
 
+    pub fn desktop_bounds(&self) -> WindowRect {
+        self.desktop
+    }
+
     pub fn origin(&self) -> (f32, f32) {
-        (self.origin_x, self.origin_y)
+        (self.desktop.x, self.desktop.y)
     }
 
     pub fn size(&self) -> (f32, f32) {
-        (self.width as f32, self.height as f32)
+        (self.desktop.w, self.desktop.h)
     }
 
     pub fn renderer(&self) -> &WinimateRenderer {
@@ -135,40 +260,158 @@ impl OverlayWindow {
         }
         self.visible = show;
         unsafe {
-            if show {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    self.origin_x as i32,
-                    self.origin_y as i32,
-                    self.width as i32,
-                    self.height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            } else {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
     }
 
-    pub fn present(&mut self, items: &[DrawItem<'_>]) {
+    fn ensure_offscreen(&mut self, req_w: u32, req_h: u32) -> Result<&OffscreenTarget, String> {
+        let bw = req_w.max(64).div_ceil(BUCKET_PX) * BUCKET_PX;
+        let bh = req_h.max(64).div_ceil(BUCKET_PX) * BUCKET_PX;
+        let max_w = self.desktop.w as u32;
+        let max_h = self.desktop.h as u32;
+        let w = bw.min(max_w.max(64));
+        let h = bh.min(max_h.max(64));
+
+        let needs_alloc = self
+            .offscreen
+            .as_ref()
+            .map(|t| t.width < w || t.height < h || t.width > w + 256 || t.height > h + 256)
+            .unwrap_or(true);
+        if needs_alloc {
+            log::debug!("Resizing overlay offscreen target to {w}x{h}");
+            self.offscreen = Some(OffscreenTarget::new(
+                self.renderer.device(),
+                self.target_format,
+                w,
+                h,
+            )?);
+        }
+        Ok(self.offscreen.as_ref().expect("offscreen allocated"))
+    }
+
+    pub fn present_rect(&mut self, dirty: WindowRect, items: &[DrawItem<'_>]) {
         if items.is_empty() {
             self.set_visible(false);
             return;
         }
-        self.set_visible(true);
-        let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(_) => {
-                self.surface.configure(self.renderer.device(), &self.config);
-                return;
-            }
+
+        let clamped = dirty.clamp_to(self.desktop);
+        let rx = clamped.x.floor() as i32;
+        let ry = clamped.y.floor() as i32;
+        let rw = (clamped.w.ceil() as u32).max(1);
+        let rh = (clamped.h.ceil() as u32).max(1);
+
+        if let Err(err) = self.ensure_offscreen(rw, rh) {
+            log::warn!("Offscreen allocation failed: {err}");
+            return;
+        }
+
+        let (tw, th, padded_bpr) = {
+            let t = self.offscreen.as_ref().expect("offscreen");
+            (t.width, t.height, t.padded_bpr)
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        self.renderer.render_to_view(&view, items);
-        frame.present();
+        let copy_w = rw.min(tw);
+        let copy_h = rh.min(th);
+
+        // Render active items into the cropped offscreen premultiplied target.
+        let mut encoder = self
+            .renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("winimate_overlay_encoder"),
+            });
+        {
+            let target = self.offscreen.as_ref().expect("offscreen");
+            self.renderer.encode_to_view(&mut encoder, &target.view, items);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &target.staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(th),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.renderer.queue().submit(Some(encoder.finish()));
+
+        // Map and copy premultiplied BGRA rows into the DIB backing UpdateLayeredWindow.
+        let target = self.offscreen.as_ref().expect("offscreen");
+        let slice = target.staging.slice(..);
+        let (tx, rx_done) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.renderer.device().poll(wgpu::Maintain::Wait);
+        let Ok(Ok(())) = rx_done.recv() else {
+            return;
+        };
+
+        {
+            let mapped = slice.get_mapped_range();
+            let row_bytes = (copy_w * 4) as usize;
+            let dib_stride = (target.dib.width * 4) as usize;
+            unsafe {
+                for y in 0..copy_h as usize {
+                    let src_off = y * padded_bpr as usize;
+                    let dst_off = y * dib_stride;
+                    let src = &mapped[src_off..src_off + row_bytes];
+                    let dst = std::slice::from_raw_parts_mut(target.dib.bits.add(dst_off), row_bytes);
+                    dst.copy_from_slice(src);
+                    if self.swizzle_rb {
+                        for px in dst.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                        }
+                    }
+                }
+            }
+        }
+        target.staging.unmap();
+
+        let dst_pt = POINT { x: rx, y: ry };
+        let src_pt = POINT { x: 0, y: 0 };
+        let win_size = SIZE {
+            cx: copy_w as i32,
+            cy: copy_h as i32,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&dst_pt),
+                Some(&win_size),
+                Some(target.dib.hdc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        };
+        if ok {
+            self.set_visible(true);
+        } else {
+            log::warn!("UpdateLayeredWindow failed");
+        }
     }
 }
 
@@ -220,5 +463,8 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

@@ -25,7 +25,7 @@ pub enum ShaderKind {
     Swarm,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowRect {
     pub x: f32,
     pub y: f32,
@@ -44,6 +44,48 @@ impl WindowRect {
             dpi_scale: dpi_scale.max(0.5),
         }
     }
+
+    pub fn expanded(self, pad_x: f32, pad_top: f32, pad_bottom: f32) -> Self {
+        Self {
+            x: self.x - pad_x,
+            y: self.y - pad_top,
+            w: (self.w + pad_x * 2.0).max(1.0),
+            h: (self.h + pad_top + pad_bottom).max(1.0),
+            dpi_scale: self.dpi_scale,
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        let min_x = self.x.min(other.x);
+        let min_y = self.y.min(other.y);
+        let max_x = (self.x + self.w).max(other.x + other.w);
+        let max_y = (self.y + self.h).max(other.y + other.h);
+        Self {
+            x: min_x,
+            y: min_y,
+            w: (max_x - min_x).max(1.0),
+            h: (max_y - min_y).max(1.0),
+            dpi_scale: self.dpi_scale.max(other.dpi_scale),
+        }
+    }
+
+    pub fn clamp_to(self, bounds: Self) -> Self {
+        let bx0 = bounds.x;
+        let by0 = bounds.y;
+        let bx1 = bounds.x + bounds.w;
+        let by1 = bounds.y + bounds.h;
+        let x0 = self.x.clamp(bx0, bx1);
+        let y0 = self.y.clamp(by0, by1);
+        let x1 = (self.x + self.w).clamp(x0, bx1);
+        let y1 = (self.y + self.h).clamp(y0, by1);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(1.0),
+            h: (y1 - y0).max(1.0),
+            dpi_scale: self.dpi_scale,
+        }
+    }
 }
 
 /// Vertex layout shared by all mesh-based window effects (48 bytes, 16-byte aligned).
@@ -54,20 +96,20 @@ pub struct MeshVertex {
     pub _pad0: f32,
     pub uv: [f32; 2],
     pub normal_xy: [f32; 2],
-    pub params: [f32; 4], // [alpha_or_mask, heat_or_shade, normal_z_or_rim, seed]
+    pub params: [f32; 4], // effect-specific payload
 }
 
-/// Per-instance data for additive/premultiplied particle quads (64 bytes).
+/// Per-instance data for particle / debris / creature quads (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ParticleInstance {
-    pub pos_size: [f32; 4], // [x, y, size_x, size_y] in overlay pixel coords
-    pub vel_rot: [f32; 4],  // [vx, vy, rotation_rad, sprite_id]
-    pub color: [f32; 4],    // premultiplied RGBA
-    pub extra: [f32; 4],    // [uv_x, uv_y, uv_w, uv_h] or effect-specific payload
+    pub pos_size: [f32; 4], // [x, y, size_x, size_y] in overlay space
+    pub vel_rot: [f32; 4],  // [vx, vy, rotation_rad, kind_or_sprite_id]
+    pub color: [f32; 4],    // premultiplied RGBA or material params
+    pub extra: [f32; 4],    // [uv_x, uv_y, uv_w/age, uv_h/seed]
 }
 
-/// Shared uniform block uploaded per active animation draw call (96 bytes, 16-byte aligned).
+/// Shared uniform block uploaded per active animation draw call (112 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct EffectUniforms {
@@ -77,6 +119,7 @@ pub struct EffectUniforms {
     pub style_a: [f32; 4],
     pub style_b: [f32; 4],
     pub style_c: [f32; 4],
+    pub origin: [f32; 4],      // [dirty_origin_x, dirty_origin_y, dt_sec, 0]
 }
 
 pub struct EffectFrameData<'a> {
@@ -93,6 +136,8 @@ pub trait WindowEffect: Send {
     /// Advances simulation by `dt_sec`. Returns `true` while the animation should keep rendering.
     fn step(&mut self, dt_sec: f32) -> bool;
     fn progress(&self) -> f32;
+    /// Bounding rectangle in desktop pixels including particles, wake, and drape spread.
+    fn bounds(&self) -> WindowRect;
     fn frame_data(&self, viewport_w: f32, viewport_h: f32) -> EffectFrameData<'_>;
 }
 

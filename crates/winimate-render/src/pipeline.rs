@@ -5,6 +5,8 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use winimate_core::{EffectFrameData, EffectUniforms, MeshVertex, ParticleInstance, ShaderKind};
 
+use crate::smoke_fluid::{PreparedSmokeDraw, SmokeFluidRenderer, SmokeStepInput};
+
 pub struct ShaderSources;
 
 impl ShaderSources {
@@ -47,19 +49,24 @@ struct StylePipelines {
     particle: wgpu::RenderPipeline,
 }
 
-/// GPU draw input pairing one active window effect frame with its uploaded texture bind group.
+/// GPU draw input pairing one active window effect frame with its uploaded texture view.
 pub struct DrawItem<'a> {
+    pub anim_id: isize,
+    pub dt_sec: f32,
+    pub dirty_origin: [f32; 2],
     pub frame: EffectFrameData<'a>,
     pub texture_view: &'a wgpu::TextureView,
 }
 
-/// Shared wgpu renderer supporting premultiplied-alpha overlay composition across DX12/Vulkan/DX11.
+/// Shared wgpu renderer supporting premultiplied-alpha offscreen rendering
+/// plus multi-pass GPU fluid simulation for Smoke.
 pub struct WinimateRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipelines: HashMap<ShaderKind, StylePipelines>,
+    smoke_fluid: Option<SmokeFluidRenderer>,
     format: wgpu::TextureFormat,
 }
 
@@ -68,6 +75,7 @@ impl WinimateRenderer {
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
+        enable_float_fluid: bool,
     ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("winimate_bind_group_layout"),
@@ -236,12 +244,15 @@ impl WinimateRenderer {
             pipelines.insert(kind, StylePipelines { mesh, particle });
         }
 
+        let smoke_fluid = enable_float_fluid.then(|| SmokeFluidRenderer::new(&device, &queue, format));
+
         Self {
             device,
             queue,
             bind_group_layout,
             sampler,
             pipelines,
+            smoke_fluid,
             format,
         }
     }
@@ -258,6 +269,10 @@ impl WinimateRenderer {
         self.format
     }
 
+    pub fn has_fluid_smoke(&self) -> bool {
+        self.smoke_fluid.is_some()
+    }
+
     pub fn upload_rgba_texture(&self, width: u32, height: u32, rgba: &[u8]) -> wgpu::Texture {
         let size = wgpu::Extent3d {
             width: width.max(1),
@@ -270,7 +285,7 @@ impl WinimateRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -292,26 +307,59 @@ impl WinimateRenderer {
         tex
     }
 
-    pub fn render_to_view(&self, target: &wgpu::TextureView, items: &[DrawItem<'_>]) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("winimate_frame_encoder"),
-            });
+    pub fn encode_to_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        items: &[DrawItem<'_>],
+    ) {
+        let active_smoke_ids: Vec<isize> = items
+            .iter()
+            .filter(|i| i.frame.shader == ShaderKind::Smoke)
+            .map(|i| i.anim_id)
+            .collect();
+        if let Some(ref mut fluid) = self.smoke_fluid {
+            fluid.retain_ids(&active_smoke_ids);
+        }
 
-        // Pre-upload per-draw transient buffers outside the render pass borrow.
-        struct Prepared {
-            shader: ShaderKind,
-            bind_group: wgpu::BindGroup,
-            vbuf: wgpu::Buffer,
-            ibuf: wgpu::Buffer,
-            index_count: u32,
-            pbuf: Option<(wgpu::Buffer, u32)>,
+        enum Prepared {
+            Mesh {
+                shader: ShaderKind,
+                bind_group: wgpu::BindGroup,
+                vbuf: wgpu::Buffer,
+                ibuf: wgpu::Buffer,
+                index_count: u32,
+                pbuf: Option<(wgpu::Buffer, u32)>,
+            },
+            FluidSmoke(PreparedSmokeDraw),
         }
 
         let mut prepared = Vec::with_capacity(items.len());
         for item in items {
-            let u: EffectUniforms = item.frame.uniforms;
+            if item.frame.shader == ShaderKind::Smoke {
+                if let Some(ref mut fluid) = self.smoke_fluid {
+                    let smoke_draw = fluid.step(
+                        &self.device,
+                        encoder,
+                        SmokeStepInput {
+                            anim_id: item.anim_id,
+                            dt_sec: item.dt_sec,
+                            dirty_origin: item.dirty_origin,
+                            base_uniforms: item.frame.uniforms,
+                            window_view: item.texture_view,
+                        },
+                    );
+                    prepared.push(Prepared::FluidSmoke(smoke_draw));
+                    continue;
+                }
+            }
+
+            let mut u: EffectUniforms = item.frame.uniforms;
+            if item.frame.shader != ShaderKind::Smoke {
+                u.origin[0] = item.dirty_origin[0];
+                u.origin[1] = item.dirty_origin[1];
+                u.origin[2] = item.dt_sec;
+            }
             let ubuf = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -363,7 +411,7 @@ impl WinimateRenderer {
             } else {
                 None
             };
-            prepared.push(Prepared {
+            prepared.push(Prepared::Mesh {
                 shader: item.frame.shader,
                 bind_group,
                 vbuf,
@@ -373,40 +421,64 @@ impl WinimateRenderer {
             });
         }
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("winimate_overlay_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("winimate_overlay_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
 
-            for p in &prepared {
-                let Some(pipe) = self.pipelines.get(&p.shader) else {
-                    continue;
-                };
-                pass.set_bind_group(0, &p.bind_group, &[]);
-                pass.set_pipeline(&pipe.mesh);
-                pass.set_vertex_buffer(0, p.vbuf.slice(..));
-                pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..p.index_count, 0, 0..1);
+        for p in &prepared {
+            match p {
+                Prepared::FluidSmoke(smoke_draw) => {
+                    if let Some(ref fluid) = self.smoke_fluid {
+                        pass.set_pipeline(fluid.composite_pipeline());
+                        pass.set_bind_group(0, &smoke_draw.bind_group, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
+                }
+                Prepared::Mesh {
+                    shader,
+                    bind_group,
+                    vbuf,
+                    ibuf,
+                    index_count,
+                    pbuf,
+                } => {
+                    let Some(pipe) = self.pipelines.get(shader) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.set_pipeline(&pipe.mesh);
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*index_count, 0, 0..1);
 
-                if let Some((ref pbuf, count)) = p.pbuf {
-                    pass.set_pipeline(&pipe.particle);
-                    pass.set_vertex_buffer(0, pbuf.slice(..));
-                    pass.draw(0..4, 0..count);
+                    if let Some((ref pbuf, count)) = pbuf {
+                        pass.set_pipeline(&pipe.particle);
+                        pass.set_vertex_buffer(0, pbuf.slice(..));
+                        pass.draw(0..4, 0..*count);
+                    }
                 }
             }
         }
+    }
 
+    pub fn render_to_view(&mut self, target: &wgpu::TextureView, items: &[DrawItem<'_>]) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("winimate_frame_encoder"),
+            });
+        self.encode_to_view(&mut encoder, target, items);
         self.queue.submit(Some(encoder.finish()));
     }
 }

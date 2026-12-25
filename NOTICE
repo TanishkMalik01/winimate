@@ -13,8 +13,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Effect physics and shader designs are inspired in part by Hyprimate
+Portions of the window effect physics and shaders (Smoke fluid solver,
+Burn arrival/curl/char model, Cloth 3D transition and ramp shading, and
+Swarm piece/agent structure) are adapted from Hyprimate
 (https://github.com/JustinBacher/hyprimate), Copyright 2026 Justin Bacher,
-licensed under the Apache License, Version 2.0. All sprites and visual assets
-in winimate are original procedural graphics; no artwork or media from
-Hyprimate is bundled.
+licensed under the Apache License, Version 2.0.
+
+All sprites, silhouettes, and UI icons in winimate are original procedural
+graphics; no artwork, sprite sheets, or demo media from Hyprimate is bundled.

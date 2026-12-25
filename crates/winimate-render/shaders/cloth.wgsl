@@ -5,6 +5,7 @@ struct Uniforms {
     style_a: vec4<f32>,
     style_b: vec4<f32>,
     style_c: vec4<f32>,
+    origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -21,14 +22,23 @@ struct MeshIn {
 struct MeshOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) alpha: f32,
+    @location(1) alpha: f32,
+    @location(2) shade_coord: f32,
 };
 
 fn to_clip(px: vec2<f32>, z: f32) -> vec4<f32> {
-    let ndc_x = (px.x * u.viewport.z) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (px.y * u.viewport.w) * 2.0;
+    let local = px - u.origin.xy;
+    let ndc_x = (local.x * u.viewport.z) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (local.y * u.viewport.w) * 2.0;
     return vec4<f32>(ndc_x, ndc_y, clamp(0.5 - z * 0.25, 0.0, 1.0), 1.0);
+}
+
+// Hyprimate `wasm-cloth-resize/cloth.frag` premultiplied light/shadow ramp.
+fn cloth_ramp(texel: f32) -> vec4<f32> {
+    let shade = (texel - 128.0) / 127.0;
+    let light = floor(max(shade, 0.0) * 114.75 + 0.5) / 255.0;
+    let shadow = floor(max(-shade, 0.0) * 153.0 + 0.5) / 255.0;
+    return vec4<f32>(light, light, light, light + shadow);
 }
 
 @vertex
@@ -36,23 +46,19 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     var out: MeshOut;
     out.clip_pos = to_clip(in.pos.xy, in.pos.z);
     out.uv = in.uv;
-    out.normal = normalize(vec3<f32>(in.normal_xy.x, in.normal_xy.y, max(in.params.z, 0.05)));
     out.alpha = in.params.x;
+    out.shade_coord = in.params.y;
     return out;
 }
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
-    let base = textureSample(win_tex, win_samp, in.uv);
-    let light_dir = normalize(vec3<f32>(-0.35, -0.5, 0.78));
-    let n = normalize(in.normal);
-    let diff = clamp(dot(n, light_dir), 0.0, 1.0);
-    let shade = mix(1.0, 0.58 + 0.52 * diff, u.style_a.z);
-    let half_v = normalize(light_dir + vec3<f32>(0.0, 0.0, 1.0));
-    let spec = pow(clamp(dot(n, half_v), 0.0, 1.0), 22.0) * u.style_a.w * 0.45;
-    let rgb = base.rgb * shade + vec3<f32>(spec);
-    let alpha = base.a * in.alpha;
-    return vec4<f32>(rgb * alpha, alpha);
+    let texel = 128.0 + clamp(in.shade_coord, -1.0, 1.0) * 127.0;
+    let lower = floor(texel);
+    let shade = mix(cloth_ramp(lower), cloth_ramp(lower + 1.0), fract(texel));
+    let base = textureSampleLevel(win_tex, win_samp, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let wc = base * in.alpha;
+    return vec4<f32>(shade.rgb * wc.a + wc.rgb * (1.0 - shade.a), wc.a);
 }
 
 struct PartIn {
@@ -63,7 +69,7 @@ struct PartIn {
 };
 
 @vertex
-fn vs_particle(@builtin(vertex_index) vid: u32, _in: PartIn) -> @builtin(position) vec4<f32> {
+fn vs_particle(@builtin(vertex_index) _vid: u32, _in: PartIn) -> @builtin(position) vec4<f32> {
     return vec4<f32>(2.0, 2.0, 0.0, 1.0);
 }
 

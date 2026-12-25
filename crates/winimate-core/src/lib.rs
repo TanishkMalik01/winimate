@@ -5,7 +5,7 @@ pub mod effects;
 pub mod rng;
 pub mod snapshot;
 
-pub use config::{Config, ConfigError, EffectStyle};
+pub use config::{BurnClosingStyle, BurnDebrisDirection, Config, ConfigError, EffectStyle, SwarmSprite};
 pub use effect::{
     create_effect, EffectFrameData, EffectUniforms, MeshVertex, ParticleInstance, Phase,
     ShaderKind, WindowEffect, WindowRect,

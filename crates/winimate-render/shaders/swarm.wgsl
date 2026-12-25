@@ -5,6 +5,7 @@ struct Uniforms {
     style_a: vec4<f32>,
     style_b: vec4<f32>,
     style_c: vec4<f32>,
+    origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -22,11 +23,13 @@ struct MeshOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) flying: f32,
 };
 
 fn to_clip(px: vec2<f32>, z: f32) -> vec4<f32> {
-    let ndc_x = (px.x * u.viewport.z) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (px.y * u.viewport.w) * 2.0;
+    let local = px - u.origin.xy;
+    let ndc_x = (local.x * u.viewport.z) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (local.y * u.viewport.w) * 2.0;
     return vec4<f32>(ndc_x, ndc_y, clamp(0.5 - z * 0.25, 0.0, 1.0), 1.0);
 }
 
@@ -36,17 +39,20 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.clip_pos = to_clip(in.pos.xy, in.pos.z);
     out.uv = in.uv;
     out.alpha = in.params.x;
+    out.flying = in.params.z;
     return out;
 }
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
-    let base = textureSample(win_tex, win_samp, in.uv);
-    let alpha = base.a * in.alpha;
-    if (alpha < 0.01) {
+    let base = textureSampleLevel(win_tex, win_samp, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let a = base.a * in.alpha;
+    if (a < 0.01) {
         discard;
     }
-    return vec4<f32>(base.rgb * alpha, alpha);
+    // Slight shadow tint while carried in flight, settling cleanly to original pixels.
+    let rgb = base.rgb * mix(1.0, 0.94, in.flying * 0.6);
+    return vec4<f32>(rgb * a, a);
 }
 
 struct PartIn {
@@ -59,9 +65,9 @@ struct PartIn {
 struct PartOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
-    @location(1) sample_uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) sprite_id: f32,
+    @location(1) color: vec4<f32>,
+    @location(2) sprite_id: f32,
+    @location(3) anim_phase: f32,
 };
 
 @vertex
@@ -76,46 +82,55 @@ fn vs_particle(@builtin(vertex_index) vid: u32, in: PartIn) -> PartOut {
     let ang = in.vel_rot.z;
     let ca = cos(ang);
     let sa = sin(ang);
-    let rot_c = vec2<f32>(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
-    let px = in.pos_size.xy + rot_c * in.pos_size.zw;
+    let rc = vec2<f32>(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
+    let px = in.pos_size.xy + rc * in.pos_size.zw;
     var out: PartOut;
-    out.clip_pos = to_clip(px, 0.5);
+    out.clip_pos = to_clip(px, 0.7);
     out.local_uv = c * 2.0;
-    out.sample_uv = clamp(in.extra.xy + c * 0.08, vec2<f32>(0.0), vec2<f32>(1.0));
     out.color = in.color;
     out.sprite_id = in.vel_rot.w;
+    out.anim_phase = in.extra.w;
     return out;
 }
 
-// Original procedural silhouettes (0 = Beetle, 1 = Moth, 2 = Swift).
-fn sprite_mask(p: vec2<f32>, sprite_id: f32) -> f32 {
+// Original animated procedural silhouettes (0 = Beetle, 1 = Moth, 2 = Swift).
+fn sprite_mask(p: vec2<f32>, sprite_id: f32, anim: f32) -> f32 {
     if (sprite_id < 0.5) {
-        // Rounded geometric beetle shell + small head.
-        let body = length(vec2<f32>(p.x * 0.9, p.y * 1.35)) - 0.68;
-        let head = length(vec2<f32>(p.x - 0.62, p.y * 1.2)) - 0.28;
-        return 1.0 - smoothstep(-0.06, 0.06, min(body, head));
+        // Articulated beetle shell + head + oscillating legs.
+        let body = length(vec2<f32>(p.x * 1.15, p.y * 1.75)) - 0.56;
+        let head = length(vec2<f32>(p.x - 0.52, p.y * 1.45)) - 0.24;
+        let step_w = sin(anim) * 0.16;
+        let leg1 = max(abs(p.x - 0.20 - step_w) - 0.08, abs(abs(p.y) - 0.56) - 0.24);
+        let leg2 = max(abs(p.x + 0.06 + step_w) - 0.08, abs(abs(p.y) - 0.62) - 0.24);
+        let leg3 = max(abs(p.x + 0.34 - step_w) - 0.08, abs(abs(p.y) - 0.52) - 0.22);
+        let d = min(min(body, head), min(leg1, min(leg2, leg3)));
+        return 1.0 - smoothstep(-0.07, 0.06, d);
     } else if (sprite_id < 1.5) {
-        // Symmetrical moth wings with subtle flutter.
-        let wing_y = abs(p.y) - 0.14 - 0.65 * clamp(0.45 - abs(p.x + 0.1), 0.0, 0.6);
-        let span = max(abs(p.x) - 0.65, wing_y);
-        let body = length(vec2<f32>(p.x * 0.75, p.y * 2.2)) - 0.55;
-        return 1.0 - smoothstep(-0.06, 0.06, min(span, body));
+        // Flapping moth wings + body.
+        let flap = 0.62 + 0.36 * sin(anim * 1.25);
+        let py = abs(p.y) / max(flap, 0.28);
+        let fore = length(vec2<f32>((p.x - 0.05) * 1.35, (py - 0.42) * 1.55)) - 0.44;
+        let hind = length(vec2<f32>((p.x + 0.32) * 1.8, (py - 0.28) * 1.9)) - 0.32;
+        let body = length(vec2<f32>(p.x * 1.05, p.y * 3.8)) - 0.55;
+        return 1.0 - smoothstep(-0.07, 0.06, min(body, min(fore, hind)));
     }
-    // Swept chevron swift silhouette.
-    let wing = abs(p.y) - max(0.0, 0.85 - (p.x + 0.35) * 0.95);
-    let tail = -p.x - 0.65 + abs(p.y) * 0.35;
-    let d = max(wing, tail);
-    return 1.0 - smoothstep(-0.06, 0.06, d);
+    // Swept chevron swift with flapping wing sweep.
+    let flap = 0.68 + 0.30 * sin(anim * 1.4);
+    let wing_y = abs(p.y) / max(flap, 0.35);
+    let wing = wing_y - max(0.0, 0.88 - (p.x + 0.32) * 1.05);
+    let tail = -p.x - 0.68 + abs(p.y) * 0.45;
+    let body = length(vec2<f32>(p.x * 1.1, p.y * 3.5)) - 0.58;
+    return 1.0 - smoothstep(-0.06, 0.06, min(body, max(wing, tail)));
 }
 
 @fragment
 fn fs_particle(in: PartOut) -> @location(0) vec4<f32> {
-    let m = sprite_mask(in.local_uv, in.sprite_id);
+    let m = sprite_mask(in.local_uv, in.sprite_id, in.anim_phase);
     if (m < 0.02) {
         discard;
     }
-    let tile = textureSample(win_tex, win_samp, in.sample_uv);
-    let rgb = mix(tile.rgb, vec3<f32>(0.15, 0.14, 0.13), 0.28);
-    let a = m * in.color.a * max(tile.a, 0.65);
+    let shade = 0.10 + 0.08 * (1.0 - clamp(length(in.local_uv), 0.0, 1.0));
+    let rgb = vec3<f32>(shade, shade * 0.96, shade * 0.94);
+    let a = m * in.color.a * 0.92;
     return vec4<f32>(rgb * a, a);
 }
