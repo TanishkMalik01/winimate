@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use winimate_core::{Phase, WindowRect};
 
 #[derive(Clone, Debug)]
@@ -22,12 +20,18 @@ mod stub;
 pub use stub::run_daemon;
 
 #[allow(dead_code)]
-pub fn launch_settings_subprocess(config_path: &PathBuf) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .arg("--settings")
-            .arg("--config")
-            .arg(config_path)
-            .spawn();
+pub fn launch_settings_subprocess(config_path: &std::path::Path) {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(err) = std::process::Command::new(exe)
+                .arg("--settings")
+                .arg("--config")
+                .arg(config_path)
+                .spawn()
+            {
+                log::warn!("Failed to launch style picker subprocess: {err}");
+            }
+        }
+        Err(err) => log::warn!("Failed to resolve current executable: {err}"),
     }
 }

@@ -9,7 +9,7 @@ Standalone Rust GPU window animations for **Windows 10 / 11** (`winimate.exe`), 
 - **Smoke** — curl-advected window dissolve with buoyant smoke wisps
 - **Swarm** — steering/boids particles carrying fractured window tiles with original procedural silhouettes (`Beetle`, `Moth`, `Swift`)
 
-Supports **Open**, **Close**, **Minimize**, and **Restore** events, a system tray menu, standalone `--settings` UI (`eframe`/`egui`), fullscreen-game auto-pause, per-process exclusions, and hot-reloaded TOML configuration at `%APPDATA%\winimate\config.toml`.
+Supports **Open**, **Close**, **Minimize**, and **Restore** events, a built-in Style Picker window (`eframe`/`egui`) with auto-save and a **Test effect** preview button, a system tray menu, fullscreen-game auto-pause, per-process exclusions, and hot-reloaded TOML configuration at `%APPDATA%\winimate\config.toml`.
 
 ## Architecture & Honest Windows Limitations
 
@@ -53,8 +53,10 @@ cargo build --release --target x86_64-pc-windows-gnu -p winimate-app
 ## CLI
 
 ```text
-winimate                Start background daemon & tray icon (Windows)
-winimate --settings     Open standalone Settings window (works on Linux too)
+winimate                Start daemon & tray icon, and open the Style Picker
+                        (running again while active opens the Style Picker)
+winimate --background   Start tray-only without opening the Style Picker (--minimized alias)
+winimate --settings     Open standalone Style Picker window only (works on Linux too)
 winimate --config PATH  Use a custom config.toml path
 ```
 

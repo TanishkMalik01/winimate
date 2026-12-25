@@ -80,15 +80,54 @@ fn make_tray_icon() -> Result<Icon, String> {
     Icon::from_rgba(rgba, size as u32, size as u32).map_err(|e| e.to_string())
 }
 
-pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
+fn build_preview_rgba(width: u32, height: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let border = x < 2 || y < 2 || x >= width - 2 || y >= height - 2;
+            let title_bar = y < 38;
+            let line1 = (68..84).contains(&y) && (28..width - 80).contains(&x);
+            let line2 = (100..112).contains(&y) && (28..width - 140).contains(&x);
+            let accent_btn = (height - 62..height - 28).contains(&y) && (28..150).contains(&x);
+            let close_dot = (12..=26).contains(&y) && (width - 32..=width - 18).contains(&x);
+            let px = if border || close_dot || accent_btn {
+                [224, 79, 43, 255]
+            } else if title_bar {
+                [42, 40, 36, 255]
+            } else if line1 {
+                [230, 227, 220, 255]
+            } else if line2 {
+                [140, 137, 129, 255]
+            } else {
+                [28, 28, 25, 255]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    rgba
+}
+
+pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let _instance = acquire_single_instance()?;
+    let _instance = match acquire_single_instance() {
+        Ok(guard) => guard,
+        Err(_) if open_picker => {
+            // Double-clicking winimate.exe while running opens the Style Picker.
+            launch_settings_subprocess(&config_path);
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut config = Config::load_or_default(&config_path);
-    let _ = config.save_to_path(&config_path);
-    let mut last_cfg_mtime = Config::file_mtime(&config_path);
+    if let Err(err) = config.save_to_path(&config_path) {
+        log::warn!("Initial config save failed: {err}");
+    }
+    let mut last_cfg_bytes = std::fs::read(&config_path).ok();
+    let trigger_path = config_path.with_file_name("preview.trigger");
 
     let mut overlay = OverlayWindow::new()?;
     let mut cache = SnapshotCache::new(config.snapshot_cache_mb);
@@ -100,13 +139,17 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
 
     // Tray icon & menu
     let menu = Menu::new();
+    let settings_item = MenuItem::new("Style Picker...", true, None);
+    let test_item = MenuItem::new("Test Effect", true, None);
     let toggle_item = CheckMenuItem::new("Enabled", true, config.enabled, None);
     let burn_item = CheckMenuItem::new("Burn", true, config.style == EffectStyle::Burn, None);
     let cloth_item = CheckMenuItem::new("Cloth", true, config.style == EffectStyle::Cloth, None);
     let smoke_item = CheckMenuItem::new("Smoke", true, config.style == EffectStyle::Smoke, None);
     let swarm_item = CheckMenuItem::new("Swarm", true, config.style == EffectStyle::Swarm, None);
-    let settings_item = MenuItem::new("Settings...", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
+    let _ = menu.append(&settings_item);
+    let _ = menu.append(&test_item);
+    let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&toggle_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&burn_item);
@@ -114,12 +157,11 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let _ = menu.append(&smoke_item);
     let _ = menu.append(&swarm_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&settings_item);
     let _ = menu.append(&quit_item);
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("winimate")
+        .with_tooltip("winimate — click Style Picker to change effects")
         .with_icon(make_tray_icon()?)
         .build()
         .map_err(|e| e.to_string())?;
@@ -127,10 +169,45 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let (ev_tx, ev_rx) = mpsc::channel();
     hooks::spawn_hook_thread(ev_tx);
 
+    if open_picker {
+        launch_settings_subprocess(&config_path);
+    }
+
     let mut last_fg_snap = Instant::now() - Duration::from_secs(10);
     let mut last_cfg_check = Instant::now();
     let menu_rx = MenuEvent::receiver();
     let mut running = true;
+
+    let spawn_preview = |overlay: &OverlayWindow,
+                         config: &Config,
+                         active: &mut Vec<ActiveAnim>,
+                         clock: &mut AnimationClock,
+                         seed_counter: &mut u64| {
+        let (vw, vh) = overlay.size();
+        let pw = 520u32;
+        let ph = 320u32;
+        let rgba = build_preview_rgba(pw, ph);
+        let texture = overlay.renderer().upload_rgba_texture(pw, ph, &rgba);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let rect = WindowRect::new(
+            ((vw - pw as f32) * 0.5).max(0.0),
+            ((vh - ph as f32) * 0.5).max(0.0),
+            pw as f32,
+            ph as f32,
+            1.0,
+        );
+        *seed_counter = seed_counter.wrapping_add(1);
+        let effect = create_effect(config.style, Phase::Close, rect, config, *seed_counter);
+        active.retain(|a| a.hwnd != -1);
+        active.push(ActiveAnim {
+            hwnd: -1,
+            effect,
+            _texture: texture,
+            view,
+            hid_real: false,
+        });
+        clock.reset();
+    };
 
     while running {
         // Pump Win32 messages for tray icon responsiveness.
@@ -149,11 +226,15 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 running = false;
             } else if id == settings_item.id() {
                 launch_settings_subprocess(&config_path);
+            } else if id == test_item.id() {
+                spawn_preview(&overlay, &config, &mut active, &mut clock, &mut seed_counter);
             } else if id == toggle_item.id() {
                 config.enabled = !config.enabled;
                 toggle_item.set_checked(config.enabled);
-                let _ = config.save_to_path(&config_path);
-                last_cfg_mtime = Config::file_mtime(&config_path);
+                if let Err(err) = config.save_to_path(&config_path) {
+                    log::warn!("Config save failed: {err}");
+                }
+                last_cfg_bytes = std::fs::read(&config_path).ok();
             } else {
                 let next_style = if id == burn_item.id() {
                     Some(EffectStyle::Burn)
@@ -172,25 +253,39 @@ pub fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     cloth_item.set_checked(style == EffectStyle::Cloth);
                     smoke_item.set_checked(style == EffectStyle::Smoke);
                     swarm_item.set_checked(style == EffectStyle::Swarm);
-                    let _ = config.save_to_path(&config_path);
-                    last_cfg_mtime = Config::file_mtime(&config_path);
+                    if let Err(err) = config.save_to_path(&config_path) {
+                        log::warn!("Config save failed: {err}");
+                    }
+                    last_cfg_bytes = std::fs::read(&config_path).ok();
                 }
             }
         }
 
-        // Hot-reload config.toml when edited by Settings subprocess or externally.
-        if last_cfg_check.elapsed() >= Duration::from_millis(400) {
+        // Hot-reload config.toml by content bytes so rapid writes always apply.
+        if last_cfg_check.elapsed() >= Duration::from_millis(200) {
             last_cfg_check = Instant::now();
-            let cur_mtime = Config::file_mtime(&config_path);
-            if cur_mtime != last_cfg_mtime {
-                last_cfg_mtime = cur_mtime;
+            if trigger_path.exists() {
+                let _ = std::fs::remove_file(&trigger_path);
                 config = Config::load_or_default(&config_path);
+                last_cfg_bytes = std::fs::read(&config_path).ok();
                 cache.set_budget_mb(config.snapshot_cache_mb);
                 toggle_item.set_checked(config.enabled);
                 burn_item.set_checked(config.style == EffectStyle::Burn);
                 cloth_item.set_checked(config.style == EffectStyle::Cloth);
                 smoke_item.set_checked(config.style == EffectStyle::Smoke);
                 swarm_item.set_checked(config.style == EffectStyle::Swarm);
+                spawn_preview(&overlay, &config, &mut active, &mut clock, &mut seed_counter);
+            } else if let Ok(cur_bytes) = std::fs::read(&config_path) {
+                if last_cfg_bytes.as_deref() != Some(cur_bytes.as_slice()) {
+                    last_cfg_bytes = Some(cur_bytes);
+                    config = Config::load_or_default(&config_path);
+                    cache.set_budget_mb(config.snapshot_cache_mb);
+                    toggle_item.set_checked(config.enabled);
+                    burn_item.set_checked(config.style == EffectStyle::Burn);
+                    cloth_item.set_checked(config.style == EffectStyle::Cloth);
+                    smoke_item.set_checked(config.style == EffectStyle::Smoke);
+                    swarm_item.set_checked(config.style == EffectStyle::Swarm);
+                }
             }
         }
 

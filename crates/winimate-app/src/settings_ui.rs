@@ -91,6 +91,15 @@ impl SettingsApp {
         }
     }
 
+    fn trigger_preview(&mut self) {
+        self.save();
+        let trigger_path = self.config_path.with_file_name("preview.trigger");
+        match std::fs::write(&trigger_path, "close") {
+            Ok(()) => self.status_note = format!("Previewing {}", self.config.style.label()),
+            Err(err) => self.status_note = format!("Preview trigger failed: {err}"),
+        }
+    }
+
     fn section_frame() -> egui::Frame {
         egui::Frame::new()
             .fill(BG_SURFACE)
@@ -102,6 +111,7 @@ impl SettingsApp {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut changed = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
@@ -115,20 +125,28 @@ impl eframe::App for SettingsApp {
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new("GPU window animations for Windows via overlay hooks")
+                            RichText::new("Closing this window keeps winimate running in the tray.")
                                 .size(12.5)
                                 .color(TEXT_MUTED),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new(if self.dirty { "Save changes" } else { "Saved" })
+                        let save_btn = egui::Button::new(
+                            RichText::new(if self.dirty { "Save" } else { "Saved" })
                                 .color(TEXT_PRIMARY),
                         )
                         .fill(if self.dirty { ACCENT } else { BG_ACTIVE })
                         .stroke(Stroke::new(1.0_f32, if self.dirty { ACCENT } else { BORDER }));
-                        if ui.add(btn).clicked() {
+                        if ui.add(save_btn).clicked() {
                             self.save();
+                        }
+                        let test_btn = egui::Button::new(
+                            RichText::new("Test effect").color(TEXT_PRIMARY),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT));
+                        if ui.add(test_btn).clicked() {
+                            self.trigger_preview();
                         }
                     });
                 });
@@ -144,26 +162,86 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Style picker first so it is immediately visible on open
+                    Self::section_frame().show(ui, |ui| {
+                        ui.label(RichText::new("STYLE").font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                        ui.add_space(6.0);
+                        for style in EffectStyle::ALL {
+                            let selected = self.config.style == style;
+                            let width = ui.available_width();
+                            let desired = egui::vec2(width, 42.0);
+                            let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let hovered = response.hovered();
+                            let fill = if selected {
+                                BG_ACTIVE
+                            } else if hovered {
+                                Color32::from_rgb(38, 37, 34)
+                            } else {
+                                BG_CANVAS
+                            };
+                            let stroke_color = if selected || hovered { ACCENT } else { BORDER };
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(3),
+                                fill,
+                                Stroke::new(1.0_f32, stroke_color),
+                                egui::StrokeKind::Inside,
+                            );
+                            let title_pos = egui::pos2(rect.left() + 12.0, rect.center().y);
+                            ui.painter().text(
+                                title_pos,
+                                egui::Align2::LEFT_CENTER,
+                                style.label(),
+                                FontId::proportional(14.5),
+                                if selected { ACCENT } else { TEXT_PRIMARY },
+                            );
+                            let summary_pos = egui::pos2(rect.left() + 92.0, rect.center().y);
+                            ui.painter().text(
+                                summary_pos,
+                                egui::Align2::LEFT_CENTER,
+                                style.summary(),
+                                FontId::proportional(12.0),
+                                TEXT_MUTED,
+                            );
+                            let badge = if selected { "ACTIVE" } else { "SELECT" };
+                            ui.painter().text(
+                                egui::pos2(rect.right() - 12.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                badge,
+                                FontId::monospace(10.5),
+                                if selected { ACCENT } else { TEXT_MUTED },
+                            );
+                            if response.clicked() && !selected {
+                                self.config.style = style;
+                                changed = true;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
                     // Global switches
                     Self::section_frame().show(ui, |ui| {
                         ui.label(RichText::new("RUNTIME").font(FontId::monospace(11.0)).color(TEXT_MUTED));
                         ui.add_space(6.0);
-                        self.dirty |= ui.checkbox(&mut self.config.enabled, "Enable animations").changed();
+                        changed |= ui.checkbox(&mut self.config.enabled, "Enable animations").changed();
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            self.dirty |= ui.checkbox(&mut self.config.enable_open, "Open").changed();
-                            self.dirty |= ui.checkbox(&mut self.config.enable_close, "Close").changed();
-                            self.dirty |= ui.checkbox(&mut self.config.enable_minimize, "Minimize").changed();
-                            self.dirty |= ui.checkbox(&mut self.config.enable_restore, "Restore").changed();
+                            changed |= ui.checkbox(&mut self.config.enable_open, "Open").changed();
+                            changed |= ui.checkbox(&mut self.config.enable_close, "Close").changed();
+                            changed |= ui.checkbox(&mut self.config.enable_minimize, "Minimize").changed();
+                            changed |= ui.checkbox(&mut self.config.enable_restore, "Restore").changed();
                         });
                         ui.add_space(6.0);
-                        self.dirty |= ui
+                        changed |= ui
                             .checkbox(
                                 &mut self.config.skip_fullscreen_games,
                                 "Pause automatically for fullscreen games",
                             )
                             .changed();
-                        self.dirty |= ui
+                        changed |= ui
                             .checkbox(
                                 &mut self.config.best_effort_hide_real_window,
                                 "Best-effort hide real window during open (non-elevated only)",
@@ -172,46 +250,14 @@ impl eframe::App for SettingsApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label("FPS cap");
-                            self.dirty |= ui.add(egui::Slider::new(&mut self.config.fps_cap, 30..=240)).changed();
+                            changed |= ui.add(egui::Slider::new(&mut self.config.fps_cap, 30..=240)).changed();
                         });
                         ui.horizontal(|ui| {
                             ui.label("Snapshot cache (MB)");
-                            self.dirty |= ui
+                            changed |= ui
                                 .add(egui::Slider::new(&mut self.config.snapshot_cache_mb, 16..=512))
                                 .changed();
                         });
-                    });
-
-                    ui.add_space(12.0);
-
-                    // Style picker (2-column asymmetric rows with 1px structural borders)
-                    Self::section_frame().show(ui, |ui| {
-                        ui.label(RichText::new("STYLE").font(FontId::monospace(11.0)).color(TEXT_MUTED));
-                        ui.add_space(6.0);
-                        for style in EffectStyle::ALL {
-                            let selected = self.config.style == style;
-                            let frame = egui::Frame::new()
-                                .fill(if selected { BG_ACTIVE } else { BG_CANVAS })
-                                .stroke(Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER }))
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(egui::Margin::symmetric(10, 8));
-                            let resp = frame.show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(style.label())
-                                            .strong()
-                                            .color(if selected { ACCENT } else { TEXT_PRIMARY }),
-                                    );
-                                    ui.label(RichText::new(style.summary()).size(12.0).color(TEXT_MUTED));
-                                });
-                            });
-                            if resp.response.interact(egui::Sense::click()).clicked() && !selected {
-                                self.config.style = style;
-                                self.dirty = true;
-                            }
-                            ui.add_space(4.0);
-                        }
                     });
 
                     ui.add_space(12.0);
@@ -227,30 +273,30 @@ impl eframe::App for SettingsApp {
                         match self.config.style {
                             EffectStyle::Burn => {
                                 let b = &mut self.config.burn;
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.close_duration_ms, 150..=3000).text("Close (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.variation, 0.0..=1.0).text("Asymmetry")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.ember_density, 0.0..=2.0).text("Ember density")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.wind_strength, 0.0..=600.0).text("Wind")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut b.gravity_strength, 0.0..=900.0).text("Gravity")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.close_duration_ms, 150..=3000).text("Close (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.variation, 0.0..=1.0).text("Asymmetry")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.ember_density, 0.0..=2.0).text("Ember density")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.wind_strength, 0.0..=600.0).text("Wind")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut b.gravity_strength, 0.0..=900.0).text("Gravity")).changed();
                             }
                             EffectStyle::Cloth => {
                                 let c = &mut self.config.cloth;
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.strength, 0.0..=1.5).text("Strength")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.flutter, 0.0..=1.5).text("Flutter")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.shading, 0.0..=1.0).text("Shading")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.shine, 0.0..=1.0).text("Sheen")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut c.gravity, 0.0..=2.5).text("Gravity")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.strength, 0.0..=1.5).text("Strength")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.flutter, 0.0..=1.5).text("Flutter")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.shading, 0.0..=1.0).text("Shading")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.shine, 0.0..=1.0).text("Sheen")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut c.gravity, 0.0..=2.5).text("Gravity")).changed();
                             }
                             EffectStyle::Smoke => {
                                 let s = &mut self.config.smoke;
-                                self.dirty |= ui.add(egui::Slider::new(&mut s.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut s.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut s.strength, 0.0..=2.0).text("Lift strength")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut s.turbulence, 0.0..=2.0).text("Turbulence")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut s.density, 0.1..=2.0).text("Density")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut s.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut s.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut s.strength, 0.0..=2.0).text("Lift strength")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut s.turbulence, 0.0..=2.0).text("Turbulence")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut s.density, 0.1..=2.0).text("Density")).changed();
                             }
                             EffectStyle::Swarm => {
                                 let sw = &mut self.config.swarm;
@@ -259,18 +305,18 @@ impl eframe::App for SettingsApp {
                                     for sp in SwarmSprite::ALL {
                                         if ui.selectable_label(sw.sprite == sp, sp.label()).clicked() {
                                             sw.sprite = sp;
-                                            self.dirty = true;
+                                            changed = true;
                                         }
                                     }
                                 });
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.count, 24..=600).text("Agents")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.speed, 300.0..=5000.0).text("Speed")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.stagger, 0.0..=0.85).text("Stagger")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.cohesion, 0.0..=1.0).text("Cohesion")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.separation, 0.0..=1.0).text("Separation")).changed();
-                                self.dirty |= ui.add(egui::Slider::new(&mut sw.wander, 0.0..=1.0).text("Wander")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.open_duration_ms, 150..=2500).text("Open (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.close_duration_ms, 150..=2500).text("Close (ms)")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.count, 24..=600).text("Agents")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.speed, 300.0..=5000.0).text("Speed")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.stagger, 0.0..=0.85).text("Stagger")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.cohesion, 0.0..=1.0).text("Cohesion")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.separation, 0.0..=1.0).text("Separation")).changed();
+                                changed |= ui.add(egui::Slider::new(&mut sw.wander, 0.0..=1.0).text("Wander")).changed();
                             }
                         }
                     });
@@ -292,7 +338,7 @@ impl eframe::App for SettingsApp {
                                 if !name.is_empty() && !self.config.excluded_processes.contains(&name) {
                                     self.config.excluded_processes.push(name);
                                     self.exclude_input.clear();
-                                    self.dirty = true;
+                                    changed = true;
                                 }
                             }
                         });
@@ -307,7 +353,7 @@ impl eframe::App for SettingsApp {
                         });
                         if let Some(i) = remove_idx {
                             self.config.excluded_processes.remove(i);
-                            self.dirty = true;
+                            changed = true;
                         }
                     });
 
@@ -319,5 +365,9 @@ impl eframe::App for SettingsApp {
                     );
                 });
             });
+
+        if changed {
+            self.save();
+        }
     }
 }

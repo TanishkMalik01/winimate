@@ -27,13 +27,15 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("winimate - GPU window animations for Windows");
-        println!("  winimate                Start background animation daemon & tray icon");
-        println!("  winimate --settings     Open settings window");
+        println!("  winimate                Start daemon and open the Style Picker");
+        println!("  winimate --background   Start daemon in tray only (no window)");
+        println!("  winimate --settings     Open Style Picker window only");
         println!("  winimate --config PATH  Use a custom config.toml path");
         return;
     }
 
-    if let Err(err) = platform::run_daemon(config_path) {
+    let background = args.iter().any(|a| a == "--background" || a == "--minimized");
+    if let Err(err) = platform::run_daemon(config_path, !background) {
         log::error!("winimate daemon exited with error: {err}");
         std::process::exit(1);
     }
