@@ -264,6 +264,10 @@ impl Default for SwarmConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -274,6 +278,8 @@ pub struct Config {
     pub enable_close: bool,
     pub enable_minimize: bool,
     pub enable_restore: bool,
+    #[serde(default = "default_true")]
+    pub enable_move: bool,
     /// Opt-in: temporarily apply WS_EX_LAYERED alpha=0 to non-elevated, non-layered
     /// target windows during open animations and restore on completion/shutdown.
     pub best_effort_hide_real_window: bool,
@@ -297,6 +303,7 @@ impl Default for Config {
             enable_close: true,
             enable_minimize: true,
             enable_restore: true,
+            enable_move: true,
             best_effort_hide_real_window: false,
             skip_fullscreen_games: true,
             fps_cap: 144,

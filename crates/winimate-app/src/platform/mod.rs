@@ -1,10 +1,18 @@
 use winimate_core::{Phase, WindowRect};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum EventKind {
+    Phase(Phase),
+    MoveStart,
+    MoveEnd,
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct WindowEvent {
     pub hwnd: isize,
-    pub phase: Phase,
+    pub kind: EventKind,
     pub rect: WindowRect,
     pub exe_name: String,
 }

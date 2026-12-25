@@ -99,6 +99,9 @@ pub struct BurnEffect {
     wind_strength: f32,
     gravity_strength: f32,
     wind_sign: f32,
+    moving: bool,
+    settle_time: f32,
+    move_vel: Vec2,
     rng: Rng,
     vertices: Vec<MeshVertex>,
     indices: Vec<u32>,
@@ -136,6 +139,9 @@ impl BurnEffect {
             wind_strength: cfg.wind_strength.clamp(0.0, 1000.0),
             gravity_strength: cfg.gravity_strength.clamp(0.0, 1800.0),
             wind_sign,
+            moving: phase.is_moving(),
+            settle_time: 0.0,
+            move_vel: Vec2::ZERO,
             rng,
             vertices: Vec::with_capacity((COLS + 1) * (ROWS + 1)),
             indices: build_grid_indices(COLS, ROWS),
@@ -150,7 +156,9 @@ impl BurnEffect {
     }
 
     fn threshold(&self, progress: f32) -> f32 {
-        if self.phase.is_closing() {
+        if self.phase.is_moving() {
+            1.15
+        } else if self.phase.is_closing() {
             progress * 1.12
         } else {
             (1.0 - progress) * 1.12
@@ -370,11 +378,79 @@ impl WindowEffect for BurnEffect {
         self.phase
     }
 
+    fn on_move(&mut self, new_rect: WindowRect, dt_sec: f32) {
+        let dt = dt_sec.max(0.004);
+        let vx = ((new_rect.x - self.rect.x) / dt).clamp(-3000.0, 3000.0);
+        let vy = ((new_rect.y - self.rect.y) / dt).clamp(-3000.0, 3000.0);
+        self.move_vel = self.move_vel.lerp(Vec2::new(vx, vy), 0.45);
+        self.rect = new_rect;
+        self.moving = true;
+        self.settle_time = 0.0;
+    }
+
+    fn end_move(&mut self) {
+        self.moving = false;
+        self.settle_time = 0.0;
+    }
+
     fn step(&mut self, dt_sec: f32) -> bool {
         let dt = dt_sec.clamp(0.0, 0.05);
         self.elapsed += dt;
+        let moving = self.phase.is_moving();
+        if moving && !self.moving {
+            self.settle_time += dt;
+        }
         let progress = self.progress();
-        self.spawn_debris(dt, progress);
+        if moving && self.moving {
+            let speed = self.move_vel.length();
+            if speed > 30.0 {
+                let scale = self.rect.dpi_scale;
+                self.ember_acc += (40.0 + speed * 0.09) * (0.4 + 0.6 * self.ember_density) * dt;
+                while self.ember_acc >= 1.0 && self.debris.len() < 460 {
+                    self.ember_acc -= 1.0;
+                    let edge_u = self.rng.next_f32();
+                    let edge_v = if self.rng.next_f32() < 0.5 { 0.0 } else { 1.0 };
+                    let (u, v) = if self.rng.next_f32() < 0.5 { (edge_u, edge_v) } else { (edge_v, edge_u) };
+                    let vel = -self.move_vel * 0.25 + Vec2::new(self.rng.range(-60.0, 60.0), -self.rng.range(60.0, 180.0));
+                    self.debris.push(Debris {
+                        kind: DebrisKind::Ember,
+                        pos: Vec2::new(self.rect.x + u * self.rect.w, self.rect.y + v * self.rect.h),
+                        vel,
+                        rot: 0.0,
+                        spin: 0.0,
+                        size: Vec2::splat(self.rng.range(3.5, 8.5) * scale),
+                        uv: Vec2::new(u, v),
+                        life: 0.0,
+                        max_life: self.rng.range(0.28, 0.62),
+                        heat: self.rng.range(0.8, 1.25),
+                        tone: self.rng.range(0.2, 0.9),
+                    });
+                }
+                self.smoke_acc += (18.0 + speed * 0.04) * dt;
+                while self.smoke_acc >= 1.0 && self.debris.len() < 512 {
+                    self.smoke_acc -= 1.0;
+                    let u = self.rng.next_f32();
+                    let v = self.rng.next_f32();
+                    let vel = -self.move_vel * 0.18 + Vec2::new(self.rng.range(-30.0, 30.0), -self.rng.range(45.0, 120.0));
+                    self.debris.push(Debris {
+                        kind: DebrisKind::Smoke,
+                        pos: Vec2::new(self.rect.x + u * self.rect.w, self.rect.y + v * self.rect.h),
+                        vel,
+                        rot: self.rng.range(0.0, std::f32::consts::TAU),
+                        spin: self.rng.range(-1.0, 1.0),
+                        size: Vec2::splat(self.rng.range(26.0, 54.0) * scale),
+                        uv: Vec2::new(u, v),
+                        life: 0.0,
+                        max_life: self.rng.range(0.38, 0.72),
+                        heat: 0.0,
+                        tone: self.rng.range(0.14, 0.30),
+                    });
+                }
+            }
+            self.move_vel *= (-dt * 4.5).exp();
+        } else {
+            self.spawn_debris(dt, progress);
+        }
 
         for d in &mut self.debris {
             d.life += dt;
@@ -403,7 +479,11 @@ impl WindowEffect for BurnEffect {
         }
         self.debris.retain(|d| d.life < d.max_life);
         self.rebuild_geometry(progress);
-        self.elapsed < self.duration || !self.debris.is_empty()
+        if moving {
+            self.moving || !self.debris.is_empty()
+        } else {
+            self.elapsed < self.duration || !self.debris.is_empty()
+        }
     }
 
     fn progress(&self) -> f32 {
@@ -438,7 +518,13 @@ impl WindowEffect for BurnEffect {
                 timing: [
                     p,
                     self.elapsed,
-                    if self.phase.is_closing() { 1.0 } else { 0.0 },
+                    if self.phase.is_moving() {
+                        2.0
+                    } else if self.phase.is_closing() {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     self.seed_phase,
                 ],
                 style_a: [

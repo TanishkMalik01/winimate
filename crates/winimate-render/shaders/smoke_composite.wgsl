@@ -70,11 +70,13 @@ fn conversion_phase(luv: vec2<f32>, s: f32, seed: f32, origin: vec2<f32>, order:
 @fragment
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let elapsed = u.timing.y;
-    let closing = u.timing.z > 0.5;
+    let moving = u.timing.z > 1.5;
+    let closing = !moving && u.timing.z > 0.5;
     let seed = u.timing.w;
     let trail = u.style_a.z;
     let density_cfg = u.style_a.w;
     let smoke_amt = u.style_b.y;
+    let presence = u.style_b.z;
     let fade = u.style_b.w;
     let origin = u.style_c.xy;
     let order = u.style_c.z;
@@ -85,7 +87,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let within = wuv.x >= 0.0 && wuv.x <= 1.0 && wuv.y >= 0.0 && wuv.y <= 1.0;
     let extent = max(min(u.window_rect.z, u.window_rect.w), 64.0);
 
-    // Solid unraveling window layer (Close) or condensing window layer (Open).
+    // Solid unraveling window layer (Close) or soft moving body veil (Move).
     var solid = vec4<f32>(0.0);
     if (within && closing) {
         let phase = conversion_phase(wuv, smoke_amt, seed, origin, order);
@@ -98,8 +100,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let fray = 1.0 - smoothstep(0.1 + 0.55 * grain, 0.3 + 0.6 * grain, phase);
         let edge_ok = step(0.0, tuv.x) * step(tuv.x, 1.0) * step(0.0, tuv.y) * step(tuv.y, 1.0);
         let texel_win = textureSampleLevel(u_window, lin_samp, clamp(tuv, vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0);
-        let a = texel_win.a * edge_ok * fray;
-        solid = vec4<f32>(texel_win.rgb * a, a);
+        let a = clamp(texel_win.a * edge_ok * fray, 0.0, 1.0);
+        solid = vec4<f32>(clamp(texel_win.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
     }
 
     // Lit, self-shadowed billowing smoke composite matching Hyprimate `smoke.frag`.
@@ -146,9 +148,22 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         var colour = dye.rgb / max(dye.a, 0.001);
         let luma = dot(colour, vec3<f32>(0.299, 0.587, 0.114));
         colour = mix(vec3<f32>(luma), colour, 0.85);
-        colour = colour * (0.48 + 0.42 * shadow + 0.38 * diffuse * shadow);
-        let alpha = (1.0 - exp(-density * 2.35 * thickness)) * fade;
+        colour = clamp(colour * (0.48 + 0.42 * shadow + 0.38 * diffuse * shadow), vec3<f32>(0.0), vec3<f32>(1.0));
+        let alpha = clamp((1.0 - exp(-density * 2.35 * thickness)) * fade, 0.0, 1.0);
         smoke = vec4<f32>(colour * alpha, alpha);
+    }
+
+    if (moving) {
+        // Keep the live moving window readable underneath billowing trailing smoke.
+        if (within && presence > 0.5) {
+            let rim_d = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+            let rim_veil = (1.0 - smoothstep(0.0, 0.24, rim_d)) * smoke_amt * 0.65;
+            let content = textureSampleLevel(u_window, lin_samp, clamp(wuv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let va = clamp(content.a * rim_veil, 0.0, 1.0);
+            let veil = vec4<f32>(clamp(content.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * va, va);
+            return smoke + veil * (1.0 - smoke.a);
+        }
+        return smoke;
     }
 
     if (!closing) {
@@ -170,7 +185,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let offset = -clamp(fluid / extent, vec2<f32>(-2.0), vec2<f32>(2.0)) * 0.025;
         let uv_c = clamp(wuv + offset * loose, vec2<f32>(0.0), vec2<f32>(1.0));
         let content = textureSampleLevel(u_window, lin_samp, uv_c, 0.0);
-        let solid_c = vec4<f32>(content.rgb * content.a, content.a);
+        let ca = clamp(content.a, 0.0, 1.0);
+        let solid_c = vec4<f32>(clamp(content.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * ca, ca);
         return mix(smoke, solid_c, formed);
     }
 

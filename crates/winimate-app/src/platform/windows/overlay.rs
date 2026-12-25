@@ -370,10 +370,15 @@ impl OverlayWindow {
                     let src = &mapped[src_off..src_off + row_bytes];
                     let dst = std::slice::from_raw_parts_mut(target.dib.bits.add(dst_off), row_bytes);
                     dst.copy_from_slice(src);
-                    if self.swizzle_rb {
-                        for px in dst.as_chunks_mut::<4>().0 {
+                    for px in dst.as_chunks_mut::<4>().0 {
+                        if self.swizzle_rb {
                             px.swap(0, 2);
                         }
+                        // Strict premultiplied invariant required by Win32 AC_SRC_ALPHA.
+                        let a = px[3];
+                        px[0] = px[0].min(a);
+                        px[1] = px[1].min(a);
+                        px[2] = px[2].min(a);
                     }
                 }
             }
@@ -394,6 +399,7 @@ impl OverlayWindow {
         };
 
         let ok = unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
             UpdateLayeredWindow(
                 self.hwnd,
                 None,
@@ -410,7 +416,8 @@ impl OverlayWindow {
         if ok {
             self.set_visible(true);
         } else {
-            log::warn!("UpdateLayeredWindow failed");
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            log::warn!("UpdateLayeredWindow failed (last_err={err:?}, rect=({rx},{ry},{copy_w}x{copy_h}))");
         }
     }
 }

@@ -41,6 +41,8 @@ pub struct ClothEffect {
     shine: f32,
     gravity: f32,
     travel_y: f32,
+    moving: bool,
+    settle_time: f32,
     nodes: Vec<ClothNode>,
     rest_dx: f32,
     rest_dy: f32,
@@ -92,7 +94,7 @@ impl ClothEffect {
                     -v,
                     fold.1 * smoothstep(0.0, 0.18, v) * 0.85,
                 );
-                let start = if closing { rest } else { curtain };
+                let start = if closing || phase.is_moving() { rest } else { curtain };
                 nodes.push(ClothNode {
                     pos: start,
                     prev: start,
@@ -130,6 +132,8 @@ impl ClothEffect {
             gravity: cfg.gravity.clamp(0.0, 3.0),
             // Quintic travel down past the window height so it glides off smoothly.
             travel_y: -2.4,
+            moving: phase.is_moving(),
+            settle_time: 0.0,
             nodes,
             rest_dx,
             rest_dy,
@@ -163,7 +167,14 @@ impl ClothEffect {
     fn rebuild_vertices(&mut self, progress: f32) {
         self.vertices.clear();
         let closing = self.phase.is_closing();
-        let alpha = if closing {
+        let moving = self.phase.is_moving();
+        let alpha = if moving {
+            if self.moving {
+                1.0
+            } else {
+                1.0 - smoothstep(0.18, 0.48, self.settle_time)
+            }
+        } else if closing {
             1.0 - smoothstep(0.68, 1.0, progress)
         } else {
             smoothstep(0.0, 0.22, progress)
@@ -229,11 +240,38 @@ impl WindowEffect for ClothEffect {
         self.phase
     }
 
+    fn on_move(&mut self, new_rect: WindowRect, _dt_sec: f32) {
+        let dx = (new_rect.x - self.rect.x) / self.rect.w.max(1.0);
+        let dy = -(new_rect.y - self.rect.y) / self.rect.h.max(1.0);
+        // Shift hanging nodes opposite the window drag so fabric trails realistically behind the rod.
+        for j in 1..=ROWS {
+            for i in 0..=COLS {
+                let k = Self::idx(i, j);
+                self.nodes[k].pos.x = (self.nodes[k].pos.x - dx).clamp(-1.6, 1.6);
+                self.nodes[k].pos.y = (self.nodes[k].pos.y - dy).clamp(-2.2, 0.8);
+                self.nodes[k].prev.x -= dx;
+                self.nodes[k].prev.y -= dy;
+            }
+        }
+        self.rect = new_rect;
+        self.moving = true;
+        self.settle_time = 0.0;
+    }
+
+    fn end_move(&mut self) {
+        self.moving = false;
+        self.settle_time = 0.0;
+    }
+
     fn step(&mut self, dt_sec: f32) -> bool {
         let dt = dt_sec.clamp(0.0, 0.033);
         self.elapsed += dt;
         let p = self.progress();
         let closing = self.phase.is_closing();
+        let moving = self.phase.is_moving();
+        if moving && !self.moving {
+            self.settle_time += dt;
+        }
         let substeps = 2;
         let sdt = dt / substeps as f32;
 
@@ -247,12 +285,16 @@ impl WindowEffect for ClothEffect {
             };
             // Quintic ease-out rod travel matching Hyprimate `ClothTransitionStep.cpp`.
             let rod_dist = sp * sp * sp * (10.0 + sp * (-15.0 + 6.0 * sp));
-            let damping = if closing {
+            let damping = if moving {
+                if self.moving { 0.94 } else { 0.88 }
+            } else if closing {
                 0.965
             } else {
                 0.955 - 0.055 * smoothstep(0.65, 0.95, sp)
             };
-            let settle_k = if closing {
+            let settle_k = if moving {
+                if self.moving { 0.04 } else { 0.14 + smoothstep(0.0, 0.4, self.settle_time) * 0.35 }
+            } else if closing {
                 0.0
             } else {
                 smoothstep(0.76, 1.0, sp) * 0.45
@@ -269,7 +311,9 @@ impl WindowEffect for ClothEffect {
                     let k = Self::idx(i, j);
                     let node = self.nodes[k];
                     if j == 0 {
-                        let target = if closing {
+                        let target = if moving {
+                            node.rest
+                        } else if closing {
                             Vec3::new(node.start.x, node.start.y + self.travel_y * rod_dist, 0.0)
                         } else {
                             node.start.lerp(node.rest, spread)
@@ -333,7 +377,11 @@ impl WindowEffect for ClothEffect {
         }
 
         self.rebuild_vertices(p);
-        self.elapsed < self.duration
+        if moving {
+            self.moving || self.settle_time < 0.48
+        } else {
+            self.elapsed < self.duration
+        }
     }
 
     fn progress(&self) -> f32 {

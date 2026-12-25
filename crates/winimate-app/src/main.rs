@@ -8,10 +8,33 @@ use std::path::PathBuf;
 use winimate_core::Config;
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = parse_config_path(&args).unwrap_or_else(Config::default_path);
+
+    let mut log_builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let is_daemon = !args
+        .iter()
+        .any(|a| a == "--settings" || a == "--help" || a == "-h" || a == "--print-config-path");
+    if cfg!(windows) && is_daemon {
+        let log_path = config_path.with_file_name("winimate.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let too_big = std::fs::metadata(&log_path)
+            .map(|m| m.len() > 1024 * 1024)
+            .unwrap_or(false);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(too_big)
+            .append(!too_big)
+            .open(&log_path)
+        {
+            log_builder.target(env_logger::Target::Pipe(Box::new(file)));
+        }
+    }
+    log_builder.init();
 
     if args.iter().any(|a| a == "--settings") {
         if let Err(err) = settings_ui::run_settings_window(config_path) {

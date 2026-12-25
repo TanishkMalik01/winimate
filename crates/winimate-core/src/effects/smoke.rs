@@ -6,9 +6,10 @@ use crate::effects::{build_grid_indices, smoothstep};
 use crate::rng::Rng;
 
 const CLOSE_RESIDUAL_SECONDS: f32 = 0.55;
+const MOVE_RESIDUAL_SECONDS: f32 = 0.65;
 
-/// Transition state matching Hyprimate's Apache-2.0 `Smoke.cpp` that drives
-/// the multi-pass GPU Eulerian fluid simulation inside `winimate-render`.
+/// Transition and drag/move state matching Hyprimate's Apache-2.0 `Smoke.cpp`
+/// that drives the multi-pass GPU Eulerian fluid simulation inside `winimate-render`.
 pub struct SmokeEffect {
     phase: Phase,
     rect: WindowRect,
@@ -23,6 +24,9 @@ pub struct SmokeEffect {
     trail: f32,
     density: f32,
     variation: f32,
+    moving: bool,
+    move_vel: [f32; 2],
+    move_smoke: f32,
     vertices: Vec<MeshVertex>,
     indices: Vec<u32>,
 }
@@ -31,6 +35,7 @@ impl SmokeEffect {
     pub fn new(phase: Phase, rect: WindowRect, cfg: &SmokeConfig, seed: u64) -> Self {
         let mut rng = Rng::new(seed ^ 0x5A0C_E123);
         let closing = phase.is_closing();
+        let moving = phase.is_moving();
         let duration = if closing {
             cfg.close_duration_ms
         } else {
@@ -38,54 +43,25 @@ impl SmokeEffect {
         } as f32
             / 1000.0;
 
-        let pad_x = (rect.w.min(rect.h) * 0.42).clamp(110.0, 240.0);
-        let pad_top = (rect.w.min(rect.h) * 0.58).clamp(150.0, 320.0);
-        let pad_bottom = (rect.w.min(rect.h) * 0.36).clamp(90.0, 200.0);
-        let domain = rect.expanded(pad_x, pad_top, pad_bottom);
-
+        let domain = Self::domain_for(rect, [0.0, 0.0]);
         let variation = cfg.variation.clamp(0.0, 1.0);
         let seed_f = rng.range(0.0, 1.0) * variation;
-        let ox = 0.5 + (rng.range(-0.28, 0.28)) * variation;
-        let oy = 0.5 + (rng.range(-0.22, 0.22)) * variation;
+        let ox = 0.5 + rng.range(-0.28, 0.28) * variation;
+        let oy = 0.5 + rng.range(-0.22, 0.22) * variation;
 
-        let vertices = vec![
-            MeshVertex {
-                pos: [domain.x, domain.y, 0.0],
-                _pad0: 0.0,
-                uv: [0.0, 0.0],
-                normal_xy: [0.0, 0.0],
-                params: [0.0, 0.0, 0.0, seed_f],
-            },
-            MeshVertex {
-                pos: [domain.x + domain.w, domain.y, 0.0],
-                _pad0: 0.0,
-                uv: [1.0, 0.0],
-                normal_xy: [0.0, 0.0],
-                params: [1.0, 0.0, 0.0, seed_f],
-            },
-            MeshVertex {
-                pos: [domain.x, domain.y + domain.h, 0.0],
-                _pad0: 0.0,
-                uv: [0.0, 1.0],
-                normal_xy: [0.0, 0.0],
-                params: [0.0, 1.0, 0.0, seed_f],
-            },
-            MeshVertex {
-                pos: [domain.x + domain.w, domain.y + domain.h, 0.0],
-                _pad0: 0.0,
-                uv: [1.0, 1.0],
-                normal_xy: [0.0, 0.0],
-                params: [1.0, 1.0, 0.0, seed_f],
-            },
-        ];
-
-        Self {
+        let mut effect = Self {
             phase,
             rect,
             domain,
             duration: duration.max(0.15),
             elapsed: 0.0,
-            residual: if closing { CLOSE_RESIDUAL_SECONDS } else { 0.2 },
+            residual: if closing {
+                CLOSE_RESIDUAL_SECONDS
+            } else if moving {
+                MOVE_RESIDUAL_SECONDS
+            } else {
+                0.2
+            },
             seed: seed_f,
             origin_uv: [ox, oy],
             strength: cfg.strength.clamp(0.0, 1.5),
@@ -93,9 +69,39 @@ impl SmokeEffect {
             trail: cfg.trail.clamp(0.0, 1.0),
             density: cfg.density.clamp(0.25, 2.0),
             variation,
-            vertices,
+            moving,
+            move_vel: [0.0, 0.0],
+            move_smoke: if moving { 0.35 } else { 0.0 },
+            vertices: Vec::with_capacity(4),
             indices: build_grid_indices(1, 1),
-        }
+        };
+        effect.rebuild_quad();
+        effect
+    }
+
+    fn domain_for(rect: WindowRect, vel: [f32; 2]) -> WindowRect {
+        let pad_x = (rect.w.min(rect.h) * 0.42).clamp(110.0, 240.0);
+        let pad_top = (rect.w.min(rect.h) * 0.58).clamp(150.0, 320.0);
+        let pad_bottom = (rect.w.min(rect.h) * 0.36).clamp(90.0, 200.0);
+        // Shift domain slightly toward trailing wake during drags.
+        let wake_x = (-vel[0] * 0.08).clamp(-140.0, 140.0);
+        let wake_y = (-vel[1] * 0.08).clamp(-140.0, 140.0);
+        let mut d = rect.expanded(pad_x, pad_top, pad_bottom);
+        d.x += wake_x;
+        d.y += wake_y;
+        d
+    }
+
+    fn rebuild_quad(&mut self) {
+        self.vertices.clear();
+        let d = self.domain;
+        let s = self.seed;
+        self.vertices.extend_from_slice(&[
+            MeshVertex { pos: [d.x, d.y, 0.0], _pad0: 0.0, uv: [0.0, 0.0], normal_xy: [0.0, 0.0], params: [0.0, 0.0, 0.0, s] },
+            MeshVertex { pos: [d.x + d.w, d.y, 0.0], _pad0: 0.0, uv: [1.0, 0.0], normal_xy: [0.0, 0.0], params: [1.0, 0.0, 0.0, s] },
+            MeshVertex { pos: [d.x, d.y + d.h, 0.0], _pad0: 0.0, uv: [0.0, 1.0], normal_xy: [0.0, 0.0], params: [0.0, 1.0, 0.0, s] },
+            MeshVertex { pos: [d.x + d.w, d.y + d.h, 0.0], _pad0: 0.0, uv: [1.0, 1.0], normal_xy: [0.0, 0.0], params: [1.0, 1.0, 0.0, s] },
+        ]);
     }
 }
 
@@ -108,9 +114,47 @@ impl WindowEffect for SmokeEffect {
         self.phase
     }
 
+    fn on_move(&mut self, new_rect: WindowRect, dt_sec: f32) {
+        let dt = dt_sec.max(0.004);
+        let vx = ((new_rect.x - self.rect.x) / dt).clamp(-3200.0, 3200.0);
+        let vy = ((new_rect.y - self.rect.y) / dt).clamp(-3200.0, 3200.0);
+        self.move_vel[0] += (vx - self.move_vel[0]) * 0.45;
+        self.move_vel[1] += (vy - self.move_vel[1]) * 0.45;
+        self.rect = new_rect;
+        self.domain = Self::domain_for(new_rect, self.move_vel);
+        self.rebuild_quad();
+        self.moving = true;
+        self.residual = MOVE_RESIDUAL_SECONDS;
+    }
+
+    fn end_move(&mut self) {
+        self.moving = false;
+    }
+
     fn step(&mut self, dt_sec: f32) -> bool {
         let dt = dt_sec.clamp(0.0, 0.05);
         self.elapsed += dt;
+
+        if self.phase.is_moving() {
+            let speed = (self.move_vel[0].hypot(self.move_vel[1]) * self.strength).clamp(0.0, 3000.0);
+            let target_smoke = if self.moving {
+                smoothstep(30.0, 420.0, speed).max(0.28)
+            } else {
+                0.0
+            };
+            let tau = if target_smoke > self.move_smoke { 0.08 } else { 0.24 };
+            self.move_smoke += (target_smoke - self.move_smoke) * (1.0 - (-dt / tau).exp());
+            let damp = (-dt * 5.0).exp();
+            self.move_vel[0] *= damp;
+            self.move_vel[1] *= damp;
+            if !self.moving && self.move_smoke < 0.02 {
+                self.residual = (self.residual - dt).max(0.0);
+            }
+            self.domain = Self::domain_for(self.rect, self.move_vel);
+            self.rebuild_quad();
+            return self.moving || self.residual > 0.0;
+        }
+
         if self.elapsed >= self.duration {
             self.residual = (self.residual - dt).max(0.0);
         }
@@ -118,7 +162,11 @@ impl WindowEffect for SmokeEffect {
     }
 
     fn progress(&self) -> f32 {
-        (self.elapsed / self.duration).clamp(0.0, 1.0)
+        if self.phase.is_moving() {
+            self.move_smoke.clamp(0.0, 1.0)
+        } else {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        }
     }
 
     fn bounds(&self) -> WindowRect {
@@ -130,41 +178,54 @@ impl WindowEffect for SmokeEffect {
         let vh = viewport_h.max(1.0);
         let p = self.progress();
         let closing = self.phase.is_closing();
-        let residual_max = if closing { CLOSE_RESIDUAL_SECONDS } else { 0.2 };
+        let moving = self.phase.is_moving();
+        let residual_max = if closing {
+            CLOSE_RESIDUAL_SECONDS
+        } else if moving {
+            MOVE_RESIDUAL_SECONDS
+        } else {
+            0.2
+        };
         let res_ratio = (self.residual / residual_max).clamp(0.0, 1.0);
 
-        // `smoke`: 0 = crisp solid window, 1 = fully converted into fluid smoke.
-        let smoke_amt = if closing {
+        let smoke_amt = if moving {
+            self.move_smoke.clamp(0.0, 1.0)
+        } else if closing {
             smoothstep(0.0, 0.85, p)
         } else {
             1.0 - smoothstep(0.0, 0.92, p)
         };
-        let fade = if self.elapsed < self.duration {
+        let fade = if moving {
+            smoothstep(0.0, 0.45, res_ratio)
+        } else if self.elapsed < self.duration {
             1.0
         } else {
             smoothstep(0.0, 0.55, res_ratio)
         };
-        let presence = if closing {
-            if self.elapsed < self.duration {
-                1.0
-            } else {
-                0.0
-            }
+        let presence = if moving {
+            if self.moving { 1.0 } else { 0.0 }
+        } else if closing && self.elapsed >= self.duration {
+            0.0
         } else {
             1.0
         };
-        // Window center offset to fluid-domain UV bounds passed inside style_c/origin.
+        let mode = if moving { 2.0 } else if closing { 1.0 } else { 0.0 };
         let order = if closing { 1.0 } else { -1.0 };
+        let (c0, c1) = if moving {
+            ((self.move_vel[0] / 2000.0).clamp(-1.5, 1.5), (self.move_vel[1] / 2000.0).clamp(-1.5, 1.5))
+        } else {
+            (self.origin_uv[0], self.origin_uv[1])
+        };
 
         EffectFrameData {
             shader: ShaderKind::Smoke,
             uniforms: EffectUniforms {
                 viewport: [vw, vh, 1.0 / vw, 1.0 / vh],
                 window_rect: [self.rect.x, self.rect.y, self.rect.w, self.rect.h],
-                timing: [p, self.elapsed, if closing { 1.0 } else { 0.0 }, self.seed],
+                timing: [p, self.elapsed, mode, self.seed],
                 style_a: [self.strength, self.turbulence, self.trail, self.density],
                 style_b: [self.variation, smoke_amt, presence, fade],
-                style_c: [self.origin_uv[0], self.origin_uv[1], order, res_ratio],
+                style_c: [c0, c1, order, res_ratio],
                 origin: [self.domain.x, self.domain.y, self.domain.w, self.domain.h],
             },
             vertices: &self.vertices,

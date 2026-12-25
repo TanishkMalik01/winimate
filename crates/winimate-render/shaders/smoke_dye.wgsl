@@ -122,7 +122,15 @@ fn fs_main(in: FsOut) -> DyeOut {
     let clumping = max(1.0 + (0.65 + 0.45 * variation) * folds, 0.2);
 
     if (inside > 0.5) {
-        if (closing) {
+        let moving = u.timing.z > 1.5;
+        if (moving) {
+            let rim_d = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+            let rim = 1.0 - smoothstep(0.0, 0.30, rim_d);
+            let mat = material_at(wuv, 0.025);
+            let feed = presence * smoke_amt * (0.4 + 0.9 * rim);
+            let deficit = max(full * clumping * feed - dye.a, 0.0);
+            dye = dye + mat * (deficit * (1.0 - exp(-dt * 11.0)));
+        } else if (closing) {
             let phase = conversion_phase(wuv, smoke_amt, seed, origin, order);
             let prev_phase = conversion_phase(wuv, prev_smoke, seed, origin, order);
             let delta = max(phase - prev_phase, 0.0);

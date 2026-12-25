@@ -85,10 +85,16 @@ fn fs_main(in: FsOut) -> @location(0) vec4<f32> {
     let stir = (0.35 + 1.35 * turbulence) * (0.45 + 0.9 * strength) * extent;
     v = v + dt * stir * (broad * 0.72 + fine * 0.55 + tendril * 0.25 * clamp(dye, 0.0, 1.0));
 
-    // Closing disperses smoke upward & slightly outward; Opening gently gathers inward with swirl.
+    // Closing disperses smoke upward & slightly outward; Moving sheds a trailing wake opposite drag; Opening gathers inward.
+    let moving = u.timing.z > 1.5;
     let radial = rel / max(length(rel), 1.0);
     let swirl = vec2<f32>(-radial.y, radial.x);
-    if (closing) {
+    if (moving) {
+        let drag_vel = u.style_c.xy * 1800.0;
+        let near = 1.0 - smoothstep(0.2, 1.4, d_norm);
+        v = v - dt * drag_vel * (1.3 * near * (0.4 + 0.6 * strength));
+        v.y = v.y - dt * extent * 0.25 * (0.35 + 0.65 * smoke_amt);
+    } else if (closing) {
         let lift = extent * (0.42 + 0.85 * min(density_cfg, 1.6)) * (0.35 + 0.85 * smoke_amt);
         v.y = v.y - dt * lift;
         v = v + dt * extent * 0.55 * strength * (radial * 0.55 + swirl * (noise3(vec3<f32>(uv * 3.0, seed * 11.0)) * 2.0 - 1.0) * 0.65) * smoothstep(0.0, 0.8, 1.0 - d_norm * 0.6);

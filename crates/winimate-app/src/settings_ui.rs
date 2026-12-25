@@ -120,7 +120,7 @@ impl SettingsApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("winimate").font(FontId::proportional(14.0)).color(TEXT_PRIMARY).strong());
-                ui.label(RichText::new("v0.2.0").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                ui.label(RichText::new("v0.2.1").font(FontId::monospace(10.5)).color(TEXT_MUTED));
             });
         });
 
@@ -221,6 +221,14 @@ impl SettingsApp {
         changed |= toggle_row(ui, IconKind::Open, "Opening animation", None, &mut self.config.enable_open);
         ui.add_space(6.0);
         changed |= toggle_row(ui, IconKind::Close, "Closing animation", None, &mut self.config.enable_close);
+        ui.add_space(6.0);
+        changed |= toggle_row(
+            ui,
+            IconKind::Layers,
+            "Drag & move physics",
+            Some("Animate smoke wakes, cloth inertia, swarm chase, or embers while dragging windows."),
+            &mut self.config.enable_move,
+        );
         ui.add_space(6.0);
         changed |= toggle_row(ui, IconKind::Minimize, "Minimize animation", None, &mut self.config.enable_minimize);
         ui.add_space(6.0);
@@ -678,9 +686,18 @@ impl eframe::App for SettingsApp {
                             .fill(BG_ELEVATED)
                             .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(86.0, 30.0));
+                            .min_size(Vec2::new(84.0, 30.0));
                         if ui.add(open_btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             self.trigger_preview("open");
+                        }
+
+                        let drag_btn = egui::Button::new(RichText::new("Test Drag").color(TEXT_PRIMARY))
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(82.0, 30.0));
+                        if ui.add(drag_btn).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            self.trigger_preview("drag");
                         }
 
                         ui.add_space(6.0);

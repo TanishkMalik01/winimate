@@ -9,11 +9,16 @@ pub enum Phase {
     Close,
     Minimize,
     Restore,
+    Move,
 }
 
 impl Phase {
     pub fn is_closing(self) -> bool {
         matches!(self, Phase::Close | Phase::Minimize)
+    }
+
+    pub fn is_moving(self) -> bool {
+        matches!(self, Phase::Move)
     }
 }
 
@@ -115,7 +120,7 @@ pub struct ParticleInstance {
 pub struct EffectUniforms {
     pub viewport: [f32; 4],    // [w, h, 1/w, 1/h]
     pub window_rect: [f32; 4], // [x, y, w, h]
-    pub timing: [f32; 4],      // [progress, elapsed_sec, closing(0|1), seed]
+    pub timing: [f32; 4],      // [progress, elapsed_sec, mode(0=open,1=close,2=move), seed]
     pub style_a: [f32; 4],
     pub style_b: [f32; 4],
     pub style_c: [f32; 4],
@@ -139,6 +144,10 @@ pub trait WindowEffect: Send {
     /// Bounding rectangle in desktop pixels including particles, wake, and drape spread.
     fn bounds(&self) -> WindowRect;
     fn frame_data(&self, viewport_w: f32, viewport_h: f32) -> EffectFrameData<'_>;
+    /// Updates target geometry while dragging a window live.
+    fn on_move(&mut self, _new_rect: WindowRect, _dt_sec: f32) {}
+    /// Signals that the user stopped dragging so the effect can settle cleanly.
+    fn end_move(&mut self) {}
 }
 
 pub fn create_effect(

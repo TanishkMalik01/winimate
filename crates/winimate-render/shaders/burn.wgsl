@@ -104,9 +104,14 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let arrival = in.params.x;
     let threshold = u.style_b.x;
     let heat = u.style_b.y;
-    let closing = u.timing.z > 0.5;
+    let moving = u.timing.z > 1.5;
+    let closing = !moving && u.timing.z > 0.5;
     let width = max(u.style_c.w, 0.01);
     let scorch_opacity = u.style_c.z;
+
+    if (moving) {
+        discard;
+    }
 
     let distance = threshold - arrival;
     if (threshold <= 0.0 && closing) {
@@ -118,15 +123,15 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         let fade = 4.0 * threshold * (1.0 - threshold);
         let edge = smoothstep(0.0, width, -distance);
         let soot = 0.45 + 0.55 * burn_fbm(in.uv * 23.0);
-        let soot_a = scorch_opacity * fade * edge * soot;
+        let soot_a = clamp(scorch_opacity * fade * edge * soot, 0.0, 1.0);
         var veil = vec4<f32>(vec3<f32>(0.025, 0.012, 0.006) * soot_a, soot_a);
         if (!closing && -distance < width * 2.6) {
             let d = -distance;
             let rim = 1.0 - smoothstep(width * 0.25, width * 2.6, d);
             let mottle = burn_grain(in.uv * vec2<f32>(250.0, 170.0));
             let glow = exp(-d / (width * 0.20)) * (0.55 + 0.45 * mottle);
-            let alpha = 0.85 * rim * (0.55 + 0.35 * mottle);
-            let rgb = vec3<f32>(0.035, 0.017, 0.009) + vec3<f32>(1.0, 0.20, 0.015) * glow;
+            let alpha = clamp(0.85 * rim * (0.55 + 0.35 * mottle), 0.0, 1.0);
+            let rgb = clamp(vec3<f32>(0.035, 0.017, 0.009) + vec3<f32>(1.0, 0.20, 0.015) * glow, vec3<f32>(0.0), vec3<f32>(1.0));
             veil = vec4<f32>(rgb * alpha, alpha) + veil * (1.0 - alpha);
         }
         if (veil.a < 0.002) {
@@ -158,7 +163,8 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     if (texel.a < 0.002) {
         discard;
     }
-    return vec4<f32>(content * texel.a, texel.a);
+    let out_a = clamp(texel.a, 0.0, 1.0);
+    return vec4<f32>(clamp(content, vec3<f32>(0.0), vec3<f32>(1.0)) * out_a, out_a);
 }
 
 struct PartIn {
@@ -216,8 +222,8 @@ fn fs_particle(in: PartOut) -> @location(0) vec4<f32> {
             discard;
         }
         let texel = textureSampleLevel(win_tex, win_samp, in.sample_uv, 0.0);
-        let col = burn_char(texel.rgb, 0.055 * clamp(exposed, 0.0, 0.8), 0.055, in.sample_uv, heat);
-        let a = coverage * opacity * max(texel.a, 0.85);
+        let col = clamp(burn_char(texel.rgb, 0.055 * clamp(exposed, 0.0, 0.8), 0.055, in.sample_uv, heat), vec3<f32>(0.0), vec3<f32>(1.0));
+        let a = clamp(coverage * opacity * max(texel.a, 0.85), 0.0, 1.0);
         return vec4<f32>(col * a, a);
     } else if (in.kind < 1.5) {
         // Glowing ember dot.
@@ -226,8 +232,8 @@ fn fs_particle(in: PartOut) -> @location(0) vec4<f32> {
             discard;
         }
         let cov = 1.0 - smoothstep(0.25, 1.0, r);
-        let rgb = char_palette(1.0, heat * 1.75);
-        let a = cov * opacity;
+        let rgb = clamp(char_palette(1.0, heat * 1.75), vec3<f32>(0.0), vec3<f32>(1.0));
+        let a = clamp(cov * opacity, 0.0, 1.0);
         return vec4<f32>(rgb * a, a);
     }
     // Dark wispy burn smoke puff.

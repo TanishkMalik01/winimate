@@ -105,3 +105,32 @@ fn window_rect_union_and_clamp() {
     assert_eq!(u.w, 800.0);
     assert_eq!(u.h, 980.0);
 }
+
+#[test]
+fn drag_effects_move_and_settle_cleanly() {
+    let cfg = Config {
+        show_experimental: true,
+        ..Config::default()
+    };
+    for style in EffectStyle::ALL {
+        let mut rect = WindowRect::new(200.0, 180.0, 600.0, 400.0, 1.0);
+        let mut fx = create_effect(style, Phase::Move, rect, &cfg, 19);
+        for i in 0..20 {
+            rect.x += 12.0;
+            rect.y += if i < 10 { 4.0 } else { -4.0 };
+            fx.on_move(rect, 1.0 / 60.0);
+            assert!(fx.step(1.0 / 60.0), "{style:?} ended prematurely during drag");
+            let f = fx.frame_data(1920.0, 1080.0);
+            assert!(f.vertices.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+        }
+        fx.end_move();
+        let mut settled = false;
+        for _ in 0..300 {
+            if !fx.step(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "{style:?} did not settle after end_move()");
+    }
+}

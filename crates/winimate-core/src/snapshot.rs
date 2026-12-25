@@ -18,7 +18,8 @@ impl Snapshot {
         self.pixels.len()
     }
 
-    /// Returns true if the buffer has valid RGBA dimensions and is not completely blank/black.
+    /// Returns true if the buffer has valid RGBA dimensions and contains non-uniform content
+    /// (rejects blank, transparent, solid-black, and unpainted solid-white frames).
     pub fn is_usable(&self) -> bool {
         let expected = (self.width as usize)
             .saturating_mul(self.height as usize)
@@ -26,30 +27,38 @@ impl Snapshot {
         if self.width < 16 || self.height < 16 || self.pixels.len() != expected {
             return false;
         }
-        // Sample a sparse grid to reject unrendered black/transparent captures quickly.
         let step_x = (self.width / 16).max(1) as usize;
         let step_y = (self.height / 16).max(1) as usize;
         let w = self.width as usize;
+        let mut visible = 0usize;
         let mut lit = 0usize;
-        let mut total = 0usize;
+        let mut min_lum = u16::MAX;
+        let mut max_lum = 0u16;
         let mut y = 0usize;
         while y < self.height as usize {
             let mut x = 0usize;
             while x < w {
                 let idx = (y * w + x) * 4;
-                let r = self.pixels[idx];
-                let g = self.pixels[idx + 1];
-                let b = self.pixels[idx + 2];
+                let r = self.pixels[idx] as u16;
+                let g = self.pixels[idx + 1] as u16;
+                let b = self.pixels[idx + 2] as u16;
                 let a = self.pixels[idx + 3];
-                if a > 8 && (r > 4 || g > 4 || b > 4) {
-                    lit += 1;
+                if a > 16 {
+                    visible += 1;
+                    let lum = (r * 3 + g * 4 + b) / 8;
+                    min_lum = min_lum.min(lum);
+                    max_lum = max_lum.max(lum);
+                    if r > 4 || g > 4 || b > 4 {
+                        lit += 1;
+                    }
                 }
-                total += 1;
                 x += step_x;
             }
             y += step_y;
         }
-        total > 0 && lit > 0
+        // Require non-zero visible pixels and luminance variation so unpainted
+        // solid-white / solid-black window shells are never animated.
+        visible >= 4 && lit > 0 && max_lum.saturating_sub(min_lum) > 4
     }
 }
 
@@ -148,7 +157,13 @@ mod tests {
     fn usability_rejects_blank_and_tiny_captures() {
         assert!(!make_snap(8, 8, 255).is_usable());
         assert!(!make_snap(64, 64, 0).is_usable());
-        assert!(make_snap(64, 64, 180).is_usable());
+        assert!(!make_snap(64, 64, 255).is_usable());
+        let mut valid = make_snap(64, 64, 240);
+        // Paint a dark title bar across the top so it resembles a real window.
+        for px in valid.pixels[..64 * 12 * 4].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[30, 30, 34, 255]);
+        }
+        assert!(valid.is_usable());
     }
 
     #[test]

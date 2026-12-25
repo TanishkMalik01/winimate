@@ -29,7 +29,8 @@ pub fn get_window_rect(hwnd_raw: isize) -> Option<WindowRect> {
 }
 
 /// Captures a window into an RGBA8 snapshot using `PrintWindow(PW_RENDERFULLCONTENT)`.
-/// Returns `None` if capture fails or yields a blank frame.
+/// Preserves genuine alpha channels (so invisible DWM shadow borders never turn solid black),
+/// and rejects blank or unpainted single-color frames.
 pub fn capture_window(hwnd_raw: isize) -> Option<Snapshot> {
     let rect = get_window_rect(hwnd_raw)?;
     let width = (rect.w.round() as i32).clamp(16, 4096);
@@ -93,10 +94,18 @@ pub fn capture_window(hwnd_raw: isize) -> Option<Snapshot> {
             return None;
         }
 
-        // Convert BGRA -> RGBA and normalize opaque zero-alpha pixels from GDI.
+        // Convert BGRA -> RGBA. Only force alpha=255 when the ENTIRE frame has alpha==0
+        // (legacy GDI output); otherwise preserve real alpha so transparent DWM borders
+        // and rounded corners never turn into opaque black boxes!
+        let mut has_any_alpha = false;
         for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
-            if px[3] == 0 {
+            if px[3] != 0 {
+                has_any_alpha = true;
+            }
+        }
+        if !has_any_alpha {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
