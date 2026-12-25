@@ -3,8 +3,12 @@ name: CI & Windows Release Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   test-linux:
@@ -31,16 +35,29 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - name: Build winimate.exe (release)
-        run: cargo build --release --locked -p winimate-app || cargo build --release -p winimate-app
-      - name: Verify binary
+        run: cargo build --release --locked -p winimate-app
+      - name: Verify binary and generate SHA256
         shell: pwsh
         run: |
           $exe = "target/release/winimate.exe"
           if (-not (Test-Path $exe)) { throw "Missing $exe" }
-          Get-Item $exe | Select-Object FullName, Length
+          $item = Get-Item $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  winimate.exe" | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "$($item.FullName) ($($item.Length) bytes) sha256=$hash"
       - name: Upload winimate.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: winimate-windows-x86_64
-          path: target/release/winimate.exe
+          path: |
+            target/release/winimate.exe
+            target/release/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            target/release/winimate.exe
+            target/release/SHA256SUMS.txt
