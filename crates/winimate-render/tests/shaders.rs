@@ -3,8 +3,8 @@ use std::mem::size_of;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use winimate_core::{EffectUniforms, MeshVertex, ParticleInstance};
 use winimate_render::{
-    ShaderSources, SmokeUniforms, SMOKE_COMPOSITE_WGSL, SMOKE_DIVERGENCE_WGSL, SMOKE_DYE_WGSL,
-    SMOKE_PRESSURE_WGSL, SMOKE_PROJECT_WGSL, SMOKE_VELOCITY_WGSL,
+    ShaderSources, SmokeUniforms, SMOKE_ADVECT_WGSL, SMOKE_COMPOSITE_WGSL, SMOKE_DIVERGENCE_WGSL,
+    SMOKE_DYE_WGSL, SMOKE_PRESSURE_WGSL, SMOKE_PROJECT_WGSL, SMOKE_VELOCITY_WGSL,
 };
 
 fn validate(name: &str, src: &str) {
@@ -24,6 +24,7 @@ fn all_wgsl_shaders_parse_and_validate() {
     validate("smoke_divergence", SMOKE_DIVERGENCE_WGSL);
     validate("smoke_pressure", SMOKE_PRESSURE_WGSL);
     validate("smoke_project", SMOKE_PROJECT_WGSL);
+    validate("smoke_advect", SMOKE_ADVECT_WGSL);
     validate("smoke_dye", SMOKE_DYE_WGSL);
     validate("smoke_composite", SMOKE_COMPOSITE_WGSL);
 }
@@ -34,6 +35,6 @@ fn gpu_structs_match_expected_wgsl_alignment() {
     assert_eq!(size_of::<ParticleInstance>(), 64);
     assert_eq!(size_of::<EffectUniforms>(), 112);
     assert_eq!(size_of::<EffectUniforms>() % 16, 0);
-    assert_eq!(size_of::<SmokeUniforms>(), 144);
+    assert_eq!(size_of::<SmokeUniforms>(), 208);
     assert_eq!(size_of::<SmokeUniforms>() % 16, 0);
 }

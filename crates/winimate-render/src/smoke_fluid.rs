@@ -8,6 +8,7 @@ pub const SMOKE_VELOCITY_WGSL: &str = include_str!("../shaders/smoke_velocity.wg
 pub const SMOKE_DIVERGENCE_WGSL: &str = include_str!("../shaders/smoke_divergence.wgsl");
 pub const SMOKE_PRESSURE_WGSL: &str = include_str!("../shaders/smoke_pressure.wgsl");
 pub const SMOKE_PROJECT_WGSL: &str = include_str!("../shaders/smoke_project.wgsl");
+pub const SMOKE_ADVECT_WGSL: &str = include_str!("../shaders/smoke_advect.wgsl");
 pub const SMOKE_DYE_WGSL: &str = include_str!("../shaders/smoke_dye.wgsl");
 pub const SMOKE_COMPOSITE_WGSL: &str = include_str!("../shaders/smoke_composite.wgsl");
 
@@ -21,11 +22,11 @@ pub struct SmokeQuality {
 }
 
 impl SmokeQuality {
-    /// Smooth hardware GPU preset (96 px max grid, 8 Jacobi iterations).
+    /// Smooth hardware GPU preset (96 px max grid, 10 Jacobi iterations, even for warm-start stability).
     pub const fn balanced() -> Self {
         Self {
             grid_max: 96,
-            jacobi_iters: 8,
+            jacobi_iters: 10,
         }
     }
 
@@ -33,7 +34,7 @@ impl SmokeQuality {
     pub const fn fast() -> Self {
         Self {
             grid_max: 64,
-            jacobi_iters: 5,
+            jacobi_iters: 6,
         }
     }
 }
@@ -54,8 +55,17 @@ pub struct SmokeUniforms {
     pub style_b: [f32; 4],
     pub style_c: [f32; 4],
     pub domain: [f32; 4],
-    pub step: [f32; 4],  // [dt, prev_smoke, grid_w, grid_h]
-    pub dirty: [f32; 4], // [dirty_ox, dirty_oy, 0, 0]
+    pub step: [f32; 4],   // [dt, prev_smoke, grid_w, grid_h]
+    pub dirty: [f32; 4],  // [dirty_ox, dirty_oy, shift_u, shift_v]
+    pub body: [f32; 4],   // [body_half_x, body_half_y, body_radius, mass]
+    pub head: [f32; 4],   // [body_offset_x, body_offset_y, transit, attract]
+    pub motion: [f32; 4], // [head_or_move_vx, head_or_move_vy, wind, dispersal]
+    pub flow: [f32; 4],   // [cohesion, settle, life, 0.0]
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 impl SmokeUniforms {
@@ -66,7 +76,88 @@ impl SmokeUniforms {
         grid_w: u32,
         grid_h: u32,
         dirty_origin: [f32; 2],
+        shift: [f32; 2],
     ) -> Self {
+        let p = u.timing[0].clamp(0.0, 1.0);
+        let elapsed = u.timing[1];
+        let mode = u.timing[2];
+        let seed = u.timing[3];
+        let moving = mode > 1.5;
+        let closing = !moving && mode > 0.5;
+        let trail = u.style_a[2].clamp(0.0, 1.0);
+        let variation = u.style_b[0].clamp(0.0, 1.0);
+        let smoke_amt = u.style_b[1].clamp(0.0, 1.0);
+        let win_w = u.window_rect[2].max(16.0);
+        let win_h = u.window_rect[3].max(16.0);
+        let half_x = win_w * 0.5;
+        let half_y = win_h * 0.5;
+        let shortest = half_x.min(half_y);
+        let life = 0.55 + 0.65 * trail;
+
+        // Hyprimate `SmokeTransit.cpp` rounded billowing head/body choreography.
+        let mass_target_x = half_x * 0.72;
+        let mass_target_y = half_y * 0.72;
+        let inside_x = ((seed * 17.31).sin()) * (half_x - 0.6 * mass_target_x).max(0.0) * variation;
+        let inside_y = ((seed * 23.73).cos()) * (half_y - 0.6 * mass_target_y).max(0.0) * variation;
+        let wander_x = (elapsed * 1.1 + seed * std::f32::consts::TAU).sin() * 0.045 * shortest;
+        let wander_y = (elapsed * 0.8 + seed * std::f32::consts::TAU * 1.5).cos() * 0.045 * shortest;
+        let spin = if (seed * 3.7).sin() < 0.0 { -1.0 } else { 1.0 };
+
+        let (body, head, motion, flow) = if moving {
+            let mvx = u.style_c[0] * 1800.0;
+            let mvy = u.style_c[1] * 1800.0;
+            let m_amt = smoke_amt;
+            let bhx = half_x * (1.0 - 0.16 * m_amt);
+            let bhy = half_y * (1.0 - 0.16 * m_amt);
+            let rad = shortest * 0.35 * m_amt;
+            (
+                [bhx, bhy, rad, m_amt],
+                [0.0, 0.0, 0.0, 0.0],
+                [mvx, mvy, 0.0, 0.0],
+                [0.0, (1.0 - m_amt) * 0.4, life, 0.0],
+            )
+        } else if closing {
+            let grow = smoothstep(0.0, 0.4, p);
+            let shrink = smoothstep(0.55, 1.0, p);
+            let s_in = 0.3 + 0.7 * grow;
+            let s_out = 1.0 - 0.88 * shrink;
+            let scale_f = s_in * s_out;
+            let bhx = (mass_target_x * scale_f).max(4.0);
+            let bhy = (mass_target_y * scale_f).max(4.0);
+            let rad = bhx.min(bhy);
+            let attract = smoothstep(0.0, 0.2, p) * (1.0 - 0.5 * smoothstep(0.8, 1.0, p));
+            let wind = spin * 0.9 * smoothstep(0.1, 0.4, p) * (1.0 - 0.6 * smoothstep(0.7, 1.0, p));
+            let dispersal = 0.8 * smoothstep(0.62, 1.0, p);
+            let hx = inside_x + wander_x;
+            let hy = inside_y + wander_y;
+            (
+                [bhx, bhy, rad, 1.0],
+                [hx, hy, 1.0, attract],
+                [0.0, -shortest * 0.25 * p, wind, dispersal],
+                [0.0, 0.0, life, 0.0],
+            )
+        } else {
+            // Opening: gather a rounded billowing head inside the window, then expand into the full surface.
+            let tiny = (0.02 * shortest).max(3.0);
+            let grow = smoothstep(0.0, 0.55, p);
+            let fill = smoothstep(0.28, 0.94, p);
+            let mid_x = tiny + (mass_target_x - tiny) * grow;
+            let mid_y = tiny + (mass_target_y - tiny) * grow;
+            let bhx = mid_x + (half_x - mid_x) * fill;
+            let bhy = mid_y + (half_y - mid_y) * fill;
+            let rad = bhx.min(bhy) * (1.0 - smoothstep(0.5, 0.95, p));
+            let hx = inside_x * (1.0 - fill) + wander_x * (1.0 - fill);
+            let hy = inside_y * (1.0 - fill) + wander_y * (1.0 - fill);
+            let transit = 1.0 - smoothstep(0.88, 1.0, p);
+            let wind = spin * 0.55 * smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.62, 0.99, p));
+            (
+                [bhx, bhy, rad, 1.0],
+                [hx, hy, transit, 0.0],
+                [0.0, 0.0, wind, 0.0],
+                [1.0, 0.0, life, 0.0],
+            )
+        };
+
         Self {
             viewport: u.viewport,
             window_rect: u.window_rect,
@@ -76,7 +167,11 @@ impl SmokeUniforms {
             style_c: u.style_c,
             domain: u.origin,
             step: [dt, prev_smoke, grid_w as f32, grid_h as f32],
-            dirty: [dirty_origin[0], dirty_origin[1], 0.0, 0.0],
+            dirty: [dirty_origin[0], dirty_origin[1], shift[0], shift[1]],
+            body,
+            head,
+            motion,
+            flow,
         }
     }
 }
@@ -113,6 +208,8 @@ struct SmokeFluidState {
     vel: [FieldTex; 2],
     dye: [FieldTex; 2],
     age: [FieldTex; 2],
+    pred_dye: FieldTex,
+    pred_age: FieldTex,
     pressure: [FieldTex; 2],
     div: FieldTex,
     ubuf: wgpu::Buffer,
@@ -120,12 +217,15 @@ struct SmokeFluidState {
     div_bg: wgpu::BindGroup,
     pres_bg: [wgpu::BindGroup; 2],
     proj_bg: [wgpu::BindGroup; 2],
+    advect_bg: [wgpu::BindGroup; 2],
     dye_bg: [wgpu::BindGroup; 2],
     comp_bg: [wgpu::BindGroup; 2],
     window_id: u64,
     dye_idx: usize,
     prev_smoke: f32,
+    prev_domain_xy: [f32; 2],
     last_seed: f32,
+    last_elapsed: f32,
     needs_clear: bool,
 }
 
@@ -134,6 +234,7 @@ impl SmokeFluidState {
     fn new(
         device: &wgpu::Device,
         renderer: &SmokeFluidRenderer,
+        domain_xy: [f32; 2],
         domain_w: f32,
         domain_h: f32,
         seed: f32,
@@ -153,6 +254,8 @@ impl SmokeFluidState {
             FieldTex::new(device, "smoke_age_0", w, h),
             FieldTex::new(device, "smoke_age_1", w, h),
         ];
+        let pred_dye = FieldTex::new(device, "smoke_pred_dye", w, h);
+        let pred_age = FieldTex::new(device, "smoke_pred_age", w, h);
         let pressure = [
             FieldTex::new(device, "smoke_pres_0", w, h),
             FieldTex::new(device, "smoke_pres_1", w, h),
@@ -175,7 +278,8 @@ impl SmokeFluidState {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&renderer.noise_view) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&renderer.clamp_sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&renderer.noise_sampler) },
                 ],
             })
         };
@@ -187,7 +291,7 @@ impl SmokeFluidState {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[1].view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.clamp_sampler) },
             ],
         });
 
@@ -199,7 +303,7 @@ impl SmokeFluidState {
                     wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pressure[slot].view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&div.view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.clamp_sampler) },
                 ],
             })
         };
@@ -213,28 +317,47 @@ impl SmokeFluidState {
                     wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[1].view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&pressure[slot].view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.clamp_sampler) },
                 ],
             })
         };
         let proj_bg = [make_proj_bg(0), make_proj_bg(1)];
 
+        let make_advect_bg = |slot: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_advect_bg"),
+                layout: &renderer.advect_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[0].view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&renderer.clamp_sampler) },
+                ],
+            })
+        };
+        let advect_bg = [make_advect_bg(0), make_advect_bg(1)];
+
         let dye_bg = build_dye_bgs(
             device,
             &renderer.dye_bgl,
             &renderer.noise_view,
-            &renderer.sampler,
+            &renderer.clamp_sampler,
+            &renderer.noise_sampler,
             &ubuf,
             &vel[0].view,
             &dye,
             &age,
+            &pred_dye.view,
+            &pred_age.view,
             window_view,
         );
         let comp_bg = build_comp_bgs(
             device,
             &renderer.comp_bgl,
             &renderer.noise_view,
-            &renderer.sampler,
+            &renderer.clamp_sampler,
+            &renderer.noise_sampler,
             &ubuf,
             &vel[0].view,
             &dye,
@@ -248,6 +371,8 @@ impl SmokeFluidState {
             vel,
             dye,
             age,
+            pred_dye,
+            pred_age,
             pressure,
             div,
             ubuf,
@@ -255,19 +380,25 @@ impl SmokeFluidState {
             div_bg,
             pres_bg,
             proj_bg,
+            advect_bg,
             dye_bg,
             comp_bg,
             window_id,
             dye_idx: 0,
             prev_smoke: 0.0,
+            prev_domain_xy: domain_xy,
             last_seed: seed,
+            last_elapsed: 0.0,
             needs_clear: true,
         }
     }
 
     fn matches(&self, domain_w: f32, domain_h: f32, seed: f32, elapsed: f32, grid_max: u32) -> bool {
         let (w, h) = choose_grid(domain_w, domain_h, grid_max);
-        self.w == w && self.h == h && (self.last_seed - seed).abs() < 1e-4 && elapsed >= 0.001
+        self.w == w
+            && self.h == h
+            && (self.last_seed - seed).abs() < 1e-4
+            && elapsed + 1e-5 >= self.last_elapsed
     }
 }
 
@@ -276,11 +407,14 @@ fn build_dye_bgs(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     noise_view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    clamp_sampler: &wgpu::Sampler,
+    noise_sampler: &wgpu::Sampler,
     ubuf: &wgpu::Buffer,
     vel0: &wgpu::TextureView,
     dye: &[FieldTex; 2],
     age: &[FieldTex; 2],
+    pred_dye: &wgpu::TextureView,
+    pred_age: &wgpu::TextureView,
     window_view: &wgpu::TextureView,
 ) -> [wgpu::BindGroup; 2] {
     let make = |slot: usize| {
@@ -292,9 +426,12 @@ fn build_dye_bgs(
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(vel0) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(window_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(noise_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pred_dye) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(pred_age) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(window_view) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(noise_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(clamp_sampler) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(noise_sampler) },
             ],
         })
     };
@@ -306,7 +443,8 @@ fn build_comp_bgs(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     noise_view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    clamp_sampler: &wgpu::Sampler,
+    noise_sampler: &wgpu::Sampler,
     ubuf: &wgpu::Buffer,
     vel0: &wgpu::TextureView,
     dye: &[FieldTex; 2],
@@ -324,7 +462,8 @@ fn build_comp_bgs(
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(vel0) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(noise_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(clamp_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(noise_sampler) },
             ],
         })
     };
@@ -346,25 +485,16 @@ fn choose_grid(domain_w: f32, domain_h: f32, grid_max: u32) -> (u32, u32) {
     }
 }
 
-fn hash3(x: u32, y: u32, z: u32) -> u8 {
-    let mut h = x.wrapping_mul(374_761_393)
-        ^ y.wrapping_mul(668_265_263)
-        ^ z.wrapping_mul(2_147_483_647);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    ((h ^ (h >> 16)) & 0xFF) as u8
-}
-
 fn build_noise_3d(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let n = NOISE_SIZE;
     let mut data = vec![0u8; (n * n * n) as usize];
-    for z in 0..n {
-        for y in 0..n {
-            for x in 0..n {
-                // Smooth wrap-around value noise tile so textureSampleLevel wraps seamlessly.
-                let idx = ((z * n + y) * n + x) as usize;
-                data[idx] = hash3(x % n, y % n, z % n);
-            }
-        }
+    // xorshift32 sequence matching Hyprimate `SmokeMaterial.cpp`.
+    let mut state: u32 = 0x6D2B_79F5;
+    for slot in &mut data {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *slot = (state >> 24) as u8;
     }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("smoke_noise_3d"),
@@ -409,7 +539,8 @@ pub struct PreparedSmokeDraw {
 pub struct SmokeFluidRenderer {
     quality: SmokeQuality,
     noise_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
+    clamp_sampler: wgpu::Sampler,
+    noise_sampler: wgpu::Sampler,
     vel_bgl: wgpu::BindGroupLayout,
     vel_pipe: wgpu::RenderPipeline,
     div_bgl: wgpu::BindGroupLayout,
@@ -418,6 +549,8 @@ pub struct SmokeFluidRenderer {
     pres_pipe: wgpu::RenderPipeline,
     proj_bgl: wgpu::BindGroupLayout,
     proj_pipe: wgpu::RenderPipeline,
+    advect_bgl: wgpu::BindGroupLayout,
+    advect_pipe: wgpu::RenderPipeline,
     dye_bgl: wgpu::BindGroupLayout,
     dye_pipe: wgpu::RenderPipeline,
     comp_bgl: wgpu::BindGroupLayout,
@@ -533,8 +666,19 @@ impl SmokeFluidRenderer {
         quality: SmokeQuality,
     ) -> Self {
         let noise_view = build_noise_3d(device, queue);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("smoke_linear_sampler"),
+        // Clamp-to-edge sampler for ALL 2D fluid fields and window snapshots so edges never wrap.
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("smoke_clamp_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        // Periodic repeat sampler reserved strictly for the 3D tileable noise volume.
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("smoke_noise_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -552,6 +696,7 @@ impl SmokeFluidRenderer {
                 tex2d_entry(3),
                 tex3d_entry(4),
                 sampler_entry(5),
+                sampler_entry(6),
             ],
         });
         let vel_pipe = build_fullscreen_pipe(
@@ -616,6 +761,25 @@ impl SmokeFluidRenderer {
             wgpu::PrimitiveTopology::TriangleList,
         );
 
+        let advect_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smoke_advect_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(1),
+                tex2d_entry(2),
+                tex2d_entry(3),
+                sampler_entry(4),
+            ],
+        });
+        let advect_pipe = build_fullscreen_pipe(
+            device,
+            "smoke_advect",
+            SMOKE_ADVECT_WGSL,
+            &advect_bgl,
+            &[Some(float_target()), Some(float_target())],
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+
         let dye_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("smoke_dye_bgl"),
             entries: &[
@@ -624,8 +788,11 @@ impl SmokeFluidRenderer {
                 tex2d_entry(2),
                 tex2d_entry(3),
                 tex2d_entry(4),
-                tex3d_entry(5),
-                sampler_entry(6),
+                tex2d_entry(5),
+                tex2d_entry(6),
+                tex3d_entry(7),
+                sampler_entry(8),
+                sampler_entry(9),
             ],
         });
         let dye_pipe = build_fullscreen_pipe(
@@ -647,6 +814,7 @@ impl SmokeFluidRenderer {
                 tex2d_entry(4),
                 tex3d_entry(5),
                 sampler_entry(6),
+                sampler_entry(7),
             ],
         });
         let comp_pipe = build_fullscreen_pipe(
@@ -665,7 +833,8 @@ impl SmokeFluidRenderer {
         Self {
             quality,
             noise_view,
-            sampler,
+            clamp_sampler,
+            noise_sampler,
             vel_bgl,
             vel_pipe,
             div_bgl,
@@ -674,6 +843,8 @@ impl SmokeFluidRenderer {
             pres_pipe,
             proj_bgl,
             proj_pipe,
+            advect_bgl,
+            advect_pipe,
             dye_bgl,
             dye_pipe,
             comp_bgl,
@@ -720,8 +891,9 @@ impl SmokeFluidRenderer {
             base_uniforms,
             window_view,
         } = input;
-        let domain_w = base_uniforms.origin[2];
-        let domain_h = base_uniforms.origin[3];
+        let domain_xy = [base_uniforms.origin[0], base_uniforms.origin[1]];
+        let domain_w = base_uniforms.origin[2].max(64.0);
+        let domain_h = base_uniforms.origin[3].max(64.0);
         let seed = base_uniforms.timing[3];
         let elapsed = base_uniforms.timing[1];
         let cur_smoke = base_uniforms.style_b[1];
@@ -734,7 +906,16 @@ impl SmokeFluidRenderer {
             .map(|s| !s.matches(domain_w, domain_h, seed, elapsed, grid_max))
             .unwrap_or(true);
         if needs_new {
-            let st = SmokeFluidState::new(device, self, domain_w, domain_h, seed, window_id, window_view);
+            let st = SmokeFluidState::new(
+                device,
+                self,
+                domain_xy,
+                domain_w,
+                domain_h,
+                seed,
+                window_id,
+                window_view,
+            );
             self.states.insert(anim_id, st);
         }
 
@@ -744,18 +925,22 @@ impl SmokeFluidRenderer {
                 device,
                 &self.dye_bgl,
                 &self.noise_view,
-                &self.sampler,
+                &self.clamp_sampler,
+                &self.noise_sampler,
                 &state.ubuf,
                 &state.vel[0].view,
                 &state.dye,
                 &state.age,
+                &state.pred_dye.view,
+                &state.pred_age.view,
                 window_view,
             );
             state.comp_bg = build_comp_bgs(
                 device,
                 &self.comp_bgl,
                 &self.noise_view,
-                &self.sampler,
+                &self.clamp_sampler,
+                &self.noise_sampler,
                 &state.ubuf,
                 &state.vel[0].view,
                 &state.dye,
@@ -765,15 +950,34 @@ impl SmokeFluidRenderer {
             state.window_id = window_id;
         }
 
+        // Reproject previous frame's fluid field when the window/domain translates during drags.
+        let shift = if state.needs_clear {
+            [0.0, 0.0]
+        } else {
+            [
+                ((domain_xy[0] - state.prev_domain_xy[0]) / domain_w).clamp(-0.5, 0.5),
+                ((domain_xy[1] - state.prev_domain_xy[1]) / domain_h).clamp(-0.5, 0.5),
+            ]
+        };
+        state.prev_domain_xy = domain_xy;
+        state.last_elapsed = elapsed;
+
         let prev_smoke = if state.needs_clear { 0.0 } else { state.prev_smoke };
-        let su = SmokeUniforms::from_effect(base_uniforms, dt_sec, prev_smoke, state.w, state.h, dirty_origin);
+        let su = SmokeUniforms::from_effect(
+            base_uniforms,
+            dt_sec,
+            prev_smoke,
+            state.w,
+            state.h,
+            dirty_origin,
+            shift,
+        );
         queue.write_buffer(&state.ubuf, 0, bytemuck::bytes_of(&su));
 
         let read_dye = state.dye_idx;
         let write_dye = 1 - read_dye;
 
         if state.needs_clear {
-            // Only clear the 4 buffers sampled on frame 0; the remaining outputs are overwritten.
             for target in [
                 &state.vel[0].view,
                 &state.dye[read_dye].view,
@@ -798,24 +1002,61 @@ impl SmokeFluidRenderer {
             state.needs_clear = false;
         }
 
-        // 1. Velocity advection + curl turbulence + buoyancy + vorticity confinement.
+        // 1. Velocity advection + boiling body circulation + curl turbulence + clamped vorticity.
         run_fs_pass(encoder, "smoke_vel_pass", &state.vel[1].view, &self.vel_pipe, &state.vel_bg[read_dye]);
 
         // 2. Divergence.
         run_fs_pass(encoder, "smoke_div_pass", &state.div.view, &self.div_pipe, &state.div_bg);
 
-        // 3. Jacobi pressure solve using ping-pong cached bind groups (zero per-frame allocations).
+        // 3. Even-count Jacobi pressure solve so warm-start stays aligned across frames.
         let mut p_idx = 0usize;
         for _ in 0..jacobi_iters {
             let p_dst = 1 - p_idx;
-            run_fs_pass(encoder, "smoke_pres_pass", &state.pressure[p_dst].view, &self.pres_pipe, &state.pres_bg[p_idx]);
+            run_fs_pass(
+                encoder,
+                "smoke_pres_pass",
+                &state.pressure[p_dst].view,
+                &self.pres_pipe,
+                &state.pres_bg[p_idx],
+            );
             p_idx = p_dst;
         }
 
         // 4. Incompressible projection -> vel[0].
         run_fs_pass(encoder, "smoke_proj_pass", &state.vel[0].view, &self.proj_pipe, &state.proj_bg[p_idx]);
 
-        // 5. MacCormack dye + age advection seeded directly from the window snapshot.
+        // 5. Semi-Lagrangian prediction pass for true MacCormack advection.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smoke_advect_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &state.pred_dye.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &state.pred_age.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.advect_pipe);
+            pass.set_bind_group(0, &state.advect_bg[read_dye], &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 6. Clamped MacCormack dye + age advection seeded from the window snapshot.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smoke_dye_pass"),

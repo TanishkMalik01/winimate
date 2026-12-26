@@ -286,24 +286,26 @@ impl WindowEffect for ClothEffect {
             // Quintic ease-out rod travel matching Hyprimate `ClothTransitionStep.cpp`.
             let rod_dist = sp * sp * sp * (10.0 + sp * (-15.0 + 6.0 * sp));
             let damping = if moving {
-                if self.moving { 0.94 } else { 0.88 }
+                if self.moving { 0.962 } else { 0.89 }
             } else if closing {
-                0.965
+                0.974
             } else {
-                0.955 - 0.055 * smoothstep(0.65, 0.95, sp)
+                0.968 - 0.065 * smoothstep(0.70, 0.96, sp)
             };
             let settle_k = if moving {
-                if self.moving { 0.04 } else { 0.14 + smoothstep(0.0, 0.4, self.settle_time) * 0.35 }
+                if self.moving { 0.015 } else { 0.14 + smoothstep(0.0, 0.4, self.settle_time) * 0.35 }
             } else if closing {
                 0.0
             } else {
-                smoothstep(0.76, 1.0, sp) * 0.45
+                smoothstep(0.78, 1.0, sp) * 0.42
             };
-            let grav = Vec3::new(0.0, -3.2 * self.gravity, 0.0);
+            let grav = Vec3::new(0.0, -3.4 * self.gravity, 0.0);
 
             for j in 0..=ROWS {
+                let v = j as f32 / ROWS as f32;
+                let row_mask = 0.25 + 1.15 * v;
                 let row_gust = if self.flutter > 0.0 {
-                    (self.freq_a * t + 0.8 * j as f32 / ROWS as f32 + self.phase_b).sin()
+                    (self.freq_a * 1.15 * t + 2.4 * v + self.phase_b).sin()
                 } else {
                     0.0
                 };
@@ -334,42 +336,48 @@ impl WindowEffect for ClothEffect {
                         Vec3::Z
                     };
 
-                    let gust_mag =
-                        self.gust_columns[i] * row_gust * self.flutter * (0.45 + 0.8 * self.strength);
-                    let force = grav + normal * (gust_mag * 2.2 * normal.z.abs().max(0.2));
+                    let u = i as f32 / COLS as f32;
+                    let ripple = (self.freq_a * 2.1 * t - 9.5 * u + 5.2 * v + self.phase_a).sin();
+                    let gust_amp = self.flutter * (0.55 + 0.9 * self.strength) * row_mask;
+                    let gust_wave = (self.gust_columns[i] * row_gust * 0.72 + ripple * 0.55) * gust_amp;
+                    let side_sway = (self.freq_a * 0.85 * t + 3.5 * v + self.phase_b).cos() * gust_amp * 2.4;
+                    let lift = (gust_wave.abs() * 1.4).min(4.0);
+                    let force = grav
+                        + Vec3::new(side_sway, lift, 0.0)
+                        + normal * (gust_wave * 24.0 * normal.z.abs().max(0.35));
 
                     let vel = (node.pos - node.prev) * damping;
                     let mut next = node.pos + vel + force * (sdt * sdt);
                     if settle_k > 0.0 {
                         next = next.lerp(node.rest, settle_k);
                     }
-                    // Keep Z bounded so perspective projection never clips behind the camera.
-                    next.z = next.z.clamp(-0.65, 0.65);
+                    // Keep Z bounded so dramatic bills never clip behind the camera.
+                    next.z = next.z.clamp(-0.85, 0.85);
                     self.nodes[k].prev = node.pos;
                     self.nodes[k].pos = next;
                 }
             }
 
-            // Distance + shear + bending constraint relaxation passes.
+            // Distance + shear + softer bending constraint relaxation so ripples propagate richly.
             for _ in 0..5 {
                 for j in 0..=ROWS {
                     for i in 0..=COLS {
                         let k = Self::idx(i, j);
                         if i < COLS {
-                            self.solve_pair(k, Self::idx(i + 1, j), self.rest_dx, 0.92);
+                            self.solve_pair(k, Self::idx(i + 1, j), self.rest_dx, 0.90);
                         }
                         if j < ROWS {
-                            self.solve_pair(k, Self::idx(i, j + 1), self.rest_dy, 0.92);
+                            self.solve_pair(k, Self::idx(i, j + 1), self.rest_dy, 0.90);
                         }
                         if i < COLS && j < ROWS {
-                            self.solve_pair(k, Self::idx(i + 1, j + 1), self.rest_diag, 0.42);
-                            self.solve_pair(Self::idx(i + 1, j), Self::idx(i, j + 1), self.rest_diag, 0.42);
+                            self.solve_pair(k, Self::idx(i + 1, j + 1), self.rest_diag, 0.36);
+                            self.solve_pair(Self::idx(i + 1, j), Self::idx(i, j + 1), self.rest_diag, 0.36);
                         }
                         if i + 2 <= COLS {
-                            self.solve_pair(k, Self::idx(i + 2, j), self.rest_dx * 2.0, 0.16);
+                            self.solve_pair(k, Self::idx(i + 2, j), self.rest_dx * 2.0, 0.08);
                         }
                         if j + 2 <= ROWS {
-                            self.solve_pair(k, Self::idx(i, j + 2), self.rest_dy * 2.0, 0.16);
+                            self.solve_pair(k, Self::idx(i, j + 2), self.rest_dy * 2.0, 0.08);
                         }
                     }
                 }

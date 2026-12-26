@@ -2,19 +2,19 @@
 
 Standalone Rust GPU window animations for **Windows 10 / 11** (`winimate.exe`), adapting physics and shaders from [Hyprimate](https://github.com/JustinBacher/hyprimate) (Apache-2.0).
 
-## Install (`v0.2.2`)
+## Install (`v0.2.3`)
 
 - **Installer (recommended):** Download **`winimate-setup.exe`** from [Releases](https://github.com/TanishkMalik01/winimate/releases). Installs per-user to `%LOCALAPPDATA%\Programs\winimate` with no admin prompt, adds a Start Menu shortcut and uninstaller, and enables **Start winimate automatically when Windows starts** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\winimate`) so it launches silently in the tray after every reboot.
 - **Portable:** Download **`winimate.exe`** directly. You can still toggle **Start winimate when Windows starts** inside **Runtime → Startup**.
 
-## Effects (`v0.2.2`)
+## Effects (`v0.2.3`)
 
-- **Smoke** *(default)* — multi-pass GPU Eulerian fluid simulation (`velocity`, `divergence`, Jacobi `pressure`, `project`, MacCormack `dye`/`age`) seeded from the window's own colors, with `32³` 3D value noise, cached bind groups/uniforms, and automatic VM/software quality scaling (`64 px` / `5` Jacobi / `60 fps` cap on VMs & WARP; `96 px` / `8` Jacobi on hardware GPUs)
-- **Cloth** — 3D hanging sheet with sinusoidal curtain-fold gathering on Open, smooth quintic rod travel off-screen on Close, inertia trailing on drag, perspective projection, gust waves, and premultiplied light/shadow ramp shading
+- **Smoke** *(default)* — Hyprimate-matched multi-pass GPU fluid simulation (`velocity`, `divergence`, even Jacobi `pressure`, `project`, true MacCormack `advect` + `dye`/`age`) with separate `ClampToEdge` 2D and `Repeat` 3D samplers, boiling rounded `bodyMask`, world-space drag reprojection, soft-blurred `Open` condensation, and automatic VM/software scaling (`64 px` / `6` Jacobi / `60 fps` cap on VMs & WARP; `96 px` / `10` Jacobi on hardware GPUs)
+- **Cloth** — 3D hanging sheet with sinusoidal curtain-fold gathering on Open, smooth quintic rod travel off-screen on Close, dual-frequency traveling flutter gusts & soft bending creases, lively drag inertia, perspective projection, and premultiplied light/shadow ramp shading
 - **Swarm** — fractured window pieces carried by steering agents (`agility`, `settling`, `variation`, `wander`) that also chase dragged windows, using original animated procedural silhouettes (`Beetle`, `Moth`, `Swift`)
 - **Burn** *(experimental — hidden until **Show experimental styles** is toggled on)* — multi-harmonic burn front, `Curl` vs `Consume` closing styles, coal/ash/fiber charring, brittle edge breakup, torn window-textured flakes, embers, and burn smoke (`Natural`, `Fall`, `Rise`, `Wind`)
 
-Includes a Style Picker (`eframe`/`egui`) with a left navigation rail (`Effects`, `Runtime`, `Exclusions`), pill toggles, 4-column style cards, metric-tabbed parameter sliders, auto-save, **Test Open** / **Test Close** / **Test Drag** previews, **Start with Windows** toggle, fullscreen-game auto-pause, per-process exclusions, and hot-reloaded TOML configuration at `%APPDATA%\winimate\config.toml` (logs saved to `%APPDATA%\winimate\winimate.log`).
+Includes a redesigned Style Picker (`eframe`/`egui`) using native Windows fonts (`Segoe UI` / `Cascadia Mono`), custom icon, left navigation rail (`Effects`, `Runtime`, `Exclusions`), animated pill toggles, borderless matte style cards, metric-tabbed crimson bar sliders, auto-save, **Test Open** / **Test Close** / **Test Drag** previews, **Start with Windows** toggle, fullscreen-game auto-pause, per-process exclusions, and hot-reloaded TOML configuration at `%APPDATA%\winimate\config.toml` (logs saved to `%APPDATA%\winimate\winimate.log`).
 
 ## Architecture & Transparent Overlay
 

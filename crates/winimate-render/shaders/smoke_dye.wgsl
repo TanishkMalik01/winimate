@@ -8,15 +8,22 @@ struct SmokeUniforms {
     domain: vec4<f32>,
     step: vec4<f32>,
     dirty: vec4<f32>,
+    body: vec4<f32>,
+    head: vec4<f32>,
+    motion: vec4<f32>,
+    flow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SmokeUniforms;
 @group(0) @binding(1) var u_vel: texture_2d<f32>;
 @group(0) @binding(2) var u_dye: texture_2d<f32>;
 @group(0) @binding(3) var u_age: texture_2d<f32>;
-@group(0) @binding(4) var u_window: texture_2d<f32>;
-@group(0) @binding(5) var u_noise: texture_3d<f32>;
-@group(0) @binding(6) var lin_samp: sampler;
+@group(0) @binding(4) var u_pred_dye: texture_2d<f32>;
+@group(0) @binding(5) var u_pred_age: texture_2d<f32>;
+@group(0) @binding(6) var u_window: texture_2d<f32>;
+@group(0) @binding(7) var u_noise: texture_3d<f32>;
+@group(0) @binding(8) var clamp_samp: sampler;
+@group(0) @binding(9) var noise_samp: sampler;
 
 struct FsOut {
     @builtin(position) pos: vec4<f32>,
@@ -39,7 +46,58 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> FsOut {
 }
 
 fn noise3(p: vec3<f32>) -> f32 {
-    return textureSampleLevel(u_noise, lin_samp, (p + vec3<f32>(0.5)) / 32.0, 0.0).r;
+    return textureSampleLevel(u_noise, noise_samp, (p + vec3<f32>(0.5)) / 32.0, 0.0).r;
+}
+
+fn rect_distance(rel: vec2<f32>, halfsize: vec2<f32>) -> f32 {
+    let q = abs(rel) - halfsize;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
+fn body_scale() -> f32 {
+    return max(2.0 * min(u.body.x, u.body.y), 48.0);
+}
+
+fn body_distance(rel: vec2<f32>) -> f32 {
+    let q = rel - u.head.xy;
+    let half_s = max(u.body.xy, vec2<f32>(2.0));
+    let r = min(u.body.z, min(half_s.x, half_s.y));
+    return rect_distance(q, max(half_s - vec2<f32>(r), vec2<f32>(1.0))) - r;
+}
+
+fn body_mask(rel: vec2<f32>, t: f32, seed: f32, grow: f32) -> f32 {
+    let q = rel - u.head.xy;
+    let half_s = max(u.body.xy, vec2<f32>(2.0));
+    let scale = body_scale();
+    let shortest = min(half_s.x, half_s.y);
+    let rounding = mix(0.45 * shortest, max(u.body.z, 0.2 * shortest), u.body.w);
+    let sd = rect_distance(q, max(half_s - vec2<f32>(rounding), vec2<f32>(1.0))) - rounding;
+    let broad = noise3(vec3<f32>(q / scale * 1.9, t * 0.4 + seed * 5.0)) - 0.5;
+    let fine = noise3(vec3<f32>(q / scale * 5.3 + vec2<f32>(3.0), t * 0.9 + seed * 3.0)) - 0.5;
+    let d = sd + (broad * 0.7 + fine * 0.3) * scale - grow * scale;
+    return 1.0 - smoothstep(-0.16 * scale, 0.02 * scale, d);
+}
+
+fn gather_drift(rel: vec2<f32>) -> vec2<f32> {
+    let attract = u.head.w;
+    let cohesion = u.flow.x;
+    if (attract <= 0.0 && cohesion <= 0.0) {
+        return vec2<f32>(0.0);
+    }
+    let from_head = rel - u.head.xy;
+    let dist = length(from_head);
+    let to_head = -from_head / max(dist, 1.0);
+    let scale = body_scale();
+    let sd = body_distance(rel);
+    let outside = smoothstep(0.1 * scale, 0.6 * scale, sd);
+    let extent = max(min(u.window_rect.z, u.window_rect.w), 48.0);
+    let reach = 1.0 - smoothstep(1.2 * extent, 2.8 * extent, dist);
+    var drift = attract * reach * (
+        to_head * outside * scale * 1.8 * min(dist / scale, 2.0)
+        + u.motion.xy * 0.7 * smoothstep(0.0, 0.3 * scale, sd)
+    );
+    drift = drift + cohesion * outside * to_head * scale * (1.2 + 1.5 * min(sd / scale, 1.5));
+    return drift;
 }
 
 fn conversion_phase(luv: vec2<f32>, s: f32, seed: f32, origin: vec2<f32>, order: f32) -> f32 {
@@ -57,15 +115,30 @@ fn conversion_phase(luv: vec2<f32>, s: f32, seed: f32, origin: vec2<f32>, order:
     return smoothstep(threshold - 0.25, threshold + 0.07, s);
 }
 
+fn opening_material(rel: vec2<f32>, luv: vec2<f32>, dye_a: f32, smoke_amt: f32, seed: f32, origin: vec2<f32>, extent: f32) -> f32 {
+    if (smoke_amt <= 0.0) {
+        return 1.0;
+    }
+    let progress = 1.0 - smoke_amt;
+    let farthest = max(origin, vec2<f32>(1.0) - origin);
+    let reach = clamp(length(luv - origin) / max(length(farthest), 0.1), 0.0, 1.0);
+    let grain = 0.68 * noise3(vec3<f32>(luv * 4.0, seed * 31.0))
+              + 0.32 * noise3(vec3<f32>(luv * 13.0, seed * 31.0 + 7.0));
+    let arrival = 0.50 * reach * reach + 0.12 * grain;
+    let body = 1.0 - smoothstep(-0.06, 0.07, body_distance(rel) / extent + 0.1 * (grain - 0.5));
+    let contact = smoothstep(0.025, 0.30, dye_a) * body;
+    return smoothstep(arrival, arrival + 0.31, progress) * mix(contact, 1.0, smoothstep(0.70, 1.0, progress));
+}
+
 fn material_at(luv: vec2<f32>, spread: f32) -> vec4<f32> {
     let aspect = u.window_rect.z / max(u.window_rect.w, 1.0);
     let r = spread * vec2<f32>(1.0, aspect);
     let c = clamp(luv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let s0 = textureSampleLevel(u_window, lin_samp, c, 0.0);
-    let s1 = textureSampleLevel(u_window, lin_samp, clamp(c + vec2<f32>(r.x, r.y * 0.3), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let s2 = textureSampleLevel(u_window, lin_samp, clamp(c - vec2<f32>(r.x, r.y * 0.3), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let s3 = textureSampleLevel(u_window, lin_samp, clamp(c + vec2<f32>(-r.x * 0.3, r.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let s4 = textureSampleLevel(u_window, lin_samp, clamp(c - vec2<f32>(-r.x * 0.3, r.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let s0 = textureSampleLevel(u_window, clamp_samp, c, 0.0);
+    let s1 = textureSampleLevel(u_window, clamp_samp, clamp(c + vec2<f32>(r.x, r.y * 0.3), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let s2 = textureSampleLevel(u_window, clamp_samp, clamp(c - vec2<f32>(r.x, r.y * 0.3), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let s3 = textureSampleLevel(u_window, clamp_samp, clamp(c + vec2<f32>(-r.x * 0.3, r.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let s4 = textureSampleLevel(u_window, clamp_samp, clamp(c - vec2<f32>(-r.x * 0.3, r.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
     return s0 * 0.36 + (s1 + s2 + s3 + s4) * 0.16;
 }
 
@@ -73,9 +146,11 @@ fn material_at(luv: vec2<f32>, spread: f32) -> vec4<f32> {
 fn fs_main(in: FsOut) -> DyeOut {
     let dt = clamp(u.step.x, 0.001, 0.04);
     let prev_smoke = u.step.y;
-    let texel = vec2<f32>(1.0) / max(u.step.zw, vec2<f32>(1.0));
+    let grid = max(u.step.zw, vec2<f32>(1.0));
+    let texel = vec2<f32>(1.0) / grid;
     let elapsed = u.timing.y;
-    let closing = u.timing.z > 0.5;
+    let moving = u.timing.z > 1.5;
+    let opening = !moving && u.timing.z < 0.5;
     let seed = u.timing.w;
     let trail = u.style_a.z;
     let density_cfg = u.style_a.w;
@@ -84,84 +159,134 @@ fn fs_main(in: FsOut) -> DyeOut {
     let presence = u.style_b.z;
     let origin = u.style_c.xy;
     let order = u.style_c.z;
+    let mass = u.body.w;
+    let transit = u.head.z;
+    let dispersal = u.motion.w;
+    let cohesion = u.flow.x;
+    let settle = u.flow.y;
+    let lifetime = max(u.flow.z, 0.1);
 
     let uv = in.uv;
-    let v = textureSampleLevel(u_vel, lin_samp, uv, 0.0).xy;
-    let disp = dt * v / max(u.domain.zw, vec2<f32>(1.0));
-    let src = clamp(uv - disp, vec2<f32>(0.0), vec2<f32>(1.0));
+    let dom = max(u.domain.zw, vec2<f32>(1.0));
+    let world = u.domain.xy + uv * dom;
+    let win_center = u.window_rect.xy + u.window_rect.zw * 0.5;
+    let rel = world - win_center;
+    let half_win = max(u.window_rect.zw * 0.5, vec2<f32>(1.0));
+    let extent = max(min(u.window_rect.z, u.window_rect.w), 48.0);
+    let scale = body_scale();
+    let shift = u.dirty.zw;
 
-    // MacCormack-style anti-diffusion blend.
-    let fwd = textureSampleLevel(u_dye, lin_samp, src, 0.0);
-    let bwd = textureSampleLevel(u_dye, lin_samp, clamp(uv + disp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-    let here = textureSampleLevel(u_dye, lin_samp, uv, 0.0);
-    var dye = clamp(fwd + 0.5 * (here - bwd), vec4<f32>(0.0), vec4<f32>(3.0));
-    // Clamp gently against neighborhood range to eliminate ringing.
-    let lo = min(min(here, fwd), textureSampleLevel(u_dye, lin_samp, src + vec2<f32>(texel.x, 0.0), 0.0));
-    let hi = max(max(here, fwd), textureSampleLevel(u_dye, lin_samp, src + vec2<f32>(0.0, texel.y), 0.0));
-    dye = mix(fwd, clamp(dye, lo, hi), 0.55);
+    // True MacCormack correction using the separate advect prediction pass (`u_pred_dye` / `u_pred_age`).
+    let v = textureSampleLevel(u_vel, clamp_samp, uv, 0.0).xy + gather_drift(rel);
+    let disp = dt * v / dom;
+    let p_prev = uv + shift;
+    let src = p_prev - disp;
+    let predicted = textureSampleLevel(u_pred_dye, clamp_samp, uv, 0.0);
+    let cur_prev = textureSampleLevel(u_dye, clamp_samp, clamp(p_prev, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let rev_pred = textureSampleLevel(u_pred_dye, clamp_samp, clamp(uv + disp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    var dye = predicted + 0.5 * (cur_prev - rev_pred);
 
-    let inbounds = step(vec2<f32>(0.0), uv - disp) * step(uv - disp, vec2<f32>(1.0));
-    dye = dye * (inbounds.x * inbounds.y);
-    let lifetime = 0.55 + 0.65 * trail;
-    var age = textureSampleLevel(u_age, lin_samp, src, 0.0).r * inbounds.x * inbounds.y / max(dye.a, 0.001);
-    age = clamp(age + dt * 0.85, 0.0, 1.6 * lifetime);
+    let last = vec2<i32>(i32(grid.x) - 1, i32(grid.y) - 1);
+    let base = vec2<i32>(floor(clamp(src, vec2<f32>(0.0), vec2<f32>(1.0)) * grid - vec2<f32>(0.5)));
+    let a = textureLoad(u_dye, clamp(base, vec2<i32>(0), last), 0);
+    let b = textureLoad(u_dye, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
+    let c = textureLoad(u_dye, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
+    let d = textureLoad(u_dye, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
+    dye = clamp(dye, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 
-    // Aging decay slows when trail is high and accelerates once nothing feeds the plume.
+    let pred_age = textureSampleLevel(u_pred_age, clamp_samp, uv, 0.0).r;
+    let prev_age = textureSampleLevel(u_age, clamp_samp, clamp(p_prev, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let rev_age = textureSampleLevel(u_pred_age, clamp_samp, clamp(uv + disp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    var age_mass = pred_age + 0.5 * (prev_age - rev_age);
+    let aa = textureLoad(u_age, clamp(base, vec2<i32>(0), last), 0).r;
+    let ab = textureLoad(u_age, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).r;
+    let ac = textureLoad(u_age, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).r;
+    let ad = textureLoad(u_age, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).r;
+    age_mass = clamp(age_mass, min(min(aa, ab), min(ac, ad)), max(max(aa, ab), max(ac, ad)));
+
+    let inbounds = step(vec2<f32>(0.0), src) * step(src, vec2<f32>(1.0));
+    let mask = inbounds.x * inbounds.y;
+    dye = max(dye * mask, vec4<f32>(0.0));
+    var age = clamp(age_mass * mask / max(dye.a, 0.0005), 0.0, 1.6 * lifetime);
+
+    // Organic ragged boiling material outline (no hard rectangular box edges!).
+    let wuv = rel / (2.0 * half_win) + vec2<f32>(0.5);
+    let q = rel - u.head.xy;
+    let buv = q / max(2.0 * u.body.xy, vec2<f32>(2.0)) + vec2<f32>(0.5);
+    let luv = mix(buv, wuv, transit);
+    let sd = body_distance(rel);
+    let fray_n = 0.65 * noise3(vec3<f32>(luv * 4.3, seed * 17.0))
+               + 0.35 * noise3(vec3<f32>(luv * 11.0 + vec2<f32>(5.0), seed * 23.0)) - 0.5;
+    let mat_d = mix(sd, rect_distance(rel, half_win), transit) + fray_n * 0.5 * scale * (1.0 - transit);
+    let cell = dom.x * texel.x;
+    let inside = 1.0 - smoothstep(-cell, cell, mat_d);
+    let body = body_mask(rel, elapsed, seed, 0.06 + 0.14 * smoke_amt);
+    let core = body_mask(rel, elapsed, seed, 0.0);
+    let formed = select(0.0, opening_material(rel, wuv, dye.a, smoke_amt, seed, origin, extent), opening);
+    let phase = select(conversion_phase(luv, smoke_amt, seed, origin, order), 1.0 - formed, opening);
+    let massed = max(mass, transit);
+
+    age = min(age + dt * (1.0 - body) * (1.0 - transit), 1.6 * lifetime);
     let life = age / lifetime;
-    let decay = mix(2.1, 0.65, trail) * (0.55 + 1.35 * life * life) + select(0.0, 1.5, presence <= 0.0);
+    let patches = noise3(vec3<f32>(world / extent * 3.4, elapsed * 0.6 + seed * 9.0));
+    let ageing = ((0.8 + 7.5 * life * life) * (1.0 + 0.4 * smoothstep(0.2, 0.7, life) * (patches - 0.4))
+                + 4.0 * (1.0 - smoothstep(0.04, 0.5, dye.a)) * smoothstep(0.3, 0.8, life)
+                + 16.0 * smoothstep(0.85, 1.1, life)) / lifetime;
+    let wake_decay = mix(ageing, mix(2.4, 0.55, trail) * (1.0 + 0.5 * mass), transit);
+    var decay = mix(wake_decay, 0.25, body * (1.0 - dispersal)) + 2.4 * dispersal * (0.1 + 2.6 * patches * patches);
+    let bound = smoothstep(0.60, 1.0, formed);
+    decay = decay + select(10.0 * (1.0 - phase), 4.0 * bound, opening) * inside * (0.25 + cohesion + 0.3 * settle);
+    let full = (0.58 + 0.58 * massed) * (0.62 + 0.52 * density_cfg);
+    decay = decay + 2.5 * transit * max(dye.a - 1.3 * full, 0.0);
+    let edge_d = min(uv, vec2<f32>(1.0) - uv);
+    let ragged = noise3(vec3<f32>(world / extent * 2.6, elapsed * 0.3 + seed * 3.0));
+    decay = decay + 9.0 * (1.0 - smoothstep(0.015, 0.04 + 0.06 * ragged, min(edge_d.x, edge_d.y)));
     dye = dye * exp(-dt * decay);
     let carried = dye.a;
 
-    // Seed smoke directly from the unraveling / forming window colors (`material_at`).
-    let world = u.domain.xy + uv * u.domain.zw;
-    let wuv = (world - u.window_rect.xy) / max(u.window_rect.zw, vec2<f32>(1.0));
-    let inside = step(0.0, wuv.x) * step(wuv.x, 1.0) * step(0.0, wuv.y) * step(wuv.y, 1.0);
-    let full = (0.7 + 0.55 * density_cfg);
-    let folds = 0.65 * noise3(vec3<f32>(wuv * 2.4, elapsed * 0.4 + seed * 21.0))
-              + 0.35 * noise3(vec3<f32>(wuv * 5.8 + vec2<f32>(7.0, 3.0), elapsed * 0.8 + seed * 13.0)) - 0.5;
-    let clumping = max(1.0 + (0.65 + 0.45 * variation) * folds, 0.2);
+    // Seed newly unravelled material on Close or moving drags.
+    let drift = (vec2<f32>(
+        noise3(vec3<f32>(luv * 3.0, elapsed * 0.4 + 3.0)),
+        noise3(vec3<f32>(luv * 3.0 + vec2<f32>(9.0), elapsed * 0.4))
+    ) - vec2<f32>(0.5)) * 0.05;
+    if (!opening && !moving) {
+        let prev_phase = conversion_phase(luv, prev_smoke, seed, origin, order);
+        dye = dye + material_at(luv, 0.014) * max(phase - prev_phase, 0.0) * inside * 1.75 * (1.0 - 0.35 * massed);
+    }
 
-    if (inside > 0.5) {
-        let moving = u.timing.z > 1.5;
-        if (moving) {
-            let rim_d = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
-            let rim = 1.0 - smoothstep(0.0, 0.30, rim_d);
-            let mat = material_at(wuv, 0.025);
-            let feed = presence * smoke_amt * (0.4 + 0.9 * rim);
-            let deficit = max(full * clumping * feed - dye.a, 0.0);
-            dye = dye + mat * (deficit * (1.0 - exp(-dt * 11.0)));
-        } else if (closing) {
-            let phase = conversion_phase(wuv, smoke_amt, seed, origin, order);
-            let prev_phase = conversion_phase(wuv, prev_smoke, seed, origin, order);
-            let delta = max(phase - prev_phase, 0.0);
-            let drift = (vec2<f32>(
-                noise3(vec3<f32>(wuv * 3.0, elapsed * 0.4 + 3.0)),
-                noise3(vec3<f32>(wuv * 3.0 + vec2<f32>(9.0), elapsed * 0.4))
-            ) - vec2<f32>(0.5)) * 0.04;
-            let mat = material_at(wuv + drift * phase, 0.015);
-            dye = dye + mat * (delta * 2.1 * full * clumping);
-            // Keep the active unraveling rim fed so dense billows peel off cleanly.
-            let rim = smoothstep(0.05, 0.45, phase) * (1.0 - smoothstep(0.65, 1.0, phase)) * presence;
-            let deficit = max(full * clumping * rim - dye.a, 0.0);
-            dye = dye + mat * (deficit * (1.0 - exp(-dt * 7.5)));
-        } else {
-            // Opening: seed rich window-colored cloud early, then condense into crisp window.
-            let seed_env = smoothstep(0.0, 0.15, smoke_amt) * (1.0 - smoothstep(0.0, 0.35, u.timing.x));
-            let mat = material_at(wuv, 0.035);
-            let deficit = max(full * clumping * (0.3 + 0.7 * smoke_amt) - dye.a, 0.0);
-            dye = dye + mat * (deficit * (1.0 - exp(-dt * (5.5 + 14.0 * seed_env))));
-            // Fade dye slightly inside the already-solidified interior.
-            let progress = 1.0 - smoke_amt;
-            let farthest = max(origin, vec2<f32>(1.0) - origin);
-            let reach = clamp(length(wuv - origin) / max(length(farthest), 0.1), 0.0, 1.0);
-            let formed = smoothstep(0.45 * reach * reach, 0.45 * reach * reach + 0.35, progress);
-            dye = dye * exp(-dt * 4.5 * smoothstep(0.65, 1.0, formed));
-        }
+    // Sustain the swirling smoke body with seeded billowing folds.
+    let feed = mix(core, body_mask(rel, elapsed, seed, -0.14), mass);
+    var sustain = feed * mix(phase, 1.0, transit * smoke_amt) * presence * (1.0 - dispersal);
+    if (opening) {
+        sustain = max(feed, 0.65 * body) * (1.0 - bound * inside) * presence * (1.0 - smoothstep(0.87, 1.0, 1.0 - smoke_amt));
+    } else if (moving) {
+        sustain = max(feed, 0.5 * body) * smoke_amt * presence;
+    }
+    let folded = q / scale;
+    let folds = 0.65 * noise3(vec3<f32>(folded * 1.8, elapsed * 0.3 + seed * 21.0))
+              + 0.35 * noise3(vec3<f32>(folded * 4.4 + vec2<f32>(7.0), elapsed * 0.7 + seed * 13.0)) - 0.5;
+    let clumping = max(1.0 + (0.6 * variation + 1.0 * transit) * folds, 0.15);
+    let deficit = max(full * clumping * sustain - dye.a, 0.0);
+    let recharge = select(dt * 5.5, dt * 8.5 + 2.7 * max(prev_smoke - smoke_amt, 0.0), opening);
+    let sample_uv = mix(luv + drift * phase, clamp(buv, vec2<f32>(0.0), vec2<f32>(1.0)), transit);
+    dye = dye + material_at(sample_uv, 0.03 + 0.07 * transit) * deficit * (1.0 - exp(-recharge));
+
+    // Shed irregular clumps from rear/flanks during drag or head transit.
+    let spd = length(u.motion.xy);
+    if (massed > 0.0 && spd > 20.0) {
+        let heading = u.motion.xy / max(spd, 1e-3);
+        let rear = dot(q / max(u.body.xy, vec2<f32>(1.0)), -heading);
+        let band = smoothstep(-0.12 * scale, 0.02 * scale, sd)
+                 * (1.0 - smoothstep(0.05 * scale, 0.32 * scale, sd))
+                 * smoothstep(-0.2, 0.6, rear);
+        let puffs = smoothstep(0.5 - 0.1 * variation, 0.8, noise3(vec3<f32>(q / scale * 3.2, elapsed * 2.3 + seed * 7.0)));
+        let shed = band * puffs * massed * mix(phase, 1.0, transit) * presence * smoothstep(40.0, 520.0, spd);
+        dye = dye + material_at(clamp(buv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.05) * shed * trail * dt * 9.0 * clamp(1.0 - dye.a / max(full, 0.05), 0.0, 1.0);
     }
 
     let border = smoothstep(vec2<f32>(0.0), 6.0 * texel, uv) * smoothstep(vec2<f32>(0.0), 6.0 * texel, vec2<f32>(1.0) - uv);
     let final_dye = min(dye * (border.x * border.y), vec4<f32>(3.0));
-    let out_age = age * carried / max(dye.a, 0.001) * final_dye.a;
+    let out_age = age * carried / max(dye.a, 0.0005) * final_dye.a;
 
     var out: DyeOut;
     out.dye = final_dye;

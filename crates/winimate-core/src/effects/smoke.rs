@@ -192,9 +192,9 @@ impl WindowEffect for SmokeEffect {
         let smoke_amt = if moving {
             self.move_smoke.clamp(0.0, 1.0)
         } else if closing {
-            smoothstep(0.0, 0.85, p)
+            smoothstep(0.0, 0.62, p)
         } else {
-            1.0 - smoothstep(0.0, 0.92, p)
+            1.0 - ((p - 0.32) / 0.68).clamp(0.0, 1.0)
         };
         let fade = if moving {
             smoothstep(0.0, 0.45, res_ratio)
@@ -205,10 +205,10 @@ impl WindowEffect for SmokeEffect {
         };
         let presence = if moving {
             if self.moving { 1.0 } else { 0.0 }
-        } else if closing && self.elapsed >= self.duration {
-            0.0
+        } else if closing {
+            1.0 - smoothstep(0.55, 1.0, p)
         } else {
-            1.0
+            smoothstep(0.0, 0.38, p)
         };
         let mode = if moving { 2.0 } else if closing { 1.0 } else { 0.0 };
         let order = if closing { 1.0 } else { -1.0 };

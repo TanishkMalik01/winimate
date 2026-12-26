@@ -8,6 +8,10 @@ struct SmokeUniforms {
     domain: vec4<f32>,
     step: vec4<f32>,
     dirty: vec4<f32>,
+    body: vec4<f32>,
+    head: vec4<f32>,
+    motion: vec4<f32>,
+    flow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SmokeUniforms;

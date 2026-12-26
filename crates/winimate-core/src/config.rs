@@ -191,12 +191,12 @@ pub struct ClothConfig {
 impl Default for ClothConfig {
     fn default() -> Self {
         Self {
-            open_duration_ms: 900,
-            close_duration_ms: 900,
-            strength: 0.65,
-            flutter: 0.5,
-            shading: 0.7,
-            shine: 0.0,
+            open_duration_ms: 950,
+            close_duration_ms: 950,
+            strength: 0.80,
+            flutter: 0.78,
+            shading: 0.82,
+            shine: 0.25,
             gravity: 1.0,
         }
     }
@@ -217,8 +217,8 @@ pub struct SmokeConfig {
 impl Default for SmokeConfig {
     fn default() -> Self {
         Self {
-            open_duration_ms: 750,
-            close_duration_ms: 850,
+            open_duration_ms: 1100,
+            close_duration_ms: 1250,
             strength: 0.85,
             turbulence: 0.65,
             trail: 0.65,
