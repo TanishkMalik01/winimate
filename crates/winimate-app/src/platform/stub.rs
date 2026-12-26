@@ -7,3 +7,11 @@ pub fn run_daemon(config_path: PathBuf, _open_picker: bool) -> Result<(), String
         config_path.display()
     ))
 }
+
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
+pub fn set_autostart_enabled(_enable: bool) -> Result<(), String> {
+    Err("Start with Windows is only available on Windows.".to_string())
+}

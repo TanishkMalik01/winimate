@@ -80,12 +80,13 @@ impl SmokeEffect {
     }
 
     fn domain_for(rect: WindowRect, vel: [f32; 2]) -> WindowRect {
-        let pad_x = (rect.w.min(rect.h) * 0.42).clamp(110.0, 240.0);
-        let pad_top = (rect.w.min(rect.h) * 0.58).clamp(150.0, 320.0);
-        let pad_bottom = (rect.w.min(rect.h) * 0.36).clamp(90.0, 200.0);
+        let min_d = rect.w.min(rect.h);
+        let pad_x = (min_d * 0.28).clamp(72.0, 140.0);
+        let pad_top = (min_d * 0.40).clamp(96.0, 190.0);
+        let pad_bottom = (min_d * 0.22).clamp(56.0, 110.0);
         // Shift domain slightly toward trailing wake during drags.
-        let wake_x = (-vel[0] * 0.08).clamp(-140.0, 140.0);
-        let wake_y = (-vel[1] * 0.08).clamp(-140.0, 140.0);
+        let wake_x = (-vel[0] * 0.05).clamp(-96.0, 96.0);
+        let wake_y = (-vel[1] * 0.05).clamp(-96.0, 96.0);
         let mut d = rect.expanded(pad_x, pad_top, pad_bottom);
         d.x += wake_x;
         d.y += wake_y;

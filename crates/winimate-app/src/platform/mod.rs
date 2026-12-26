@@ -20,12 +20,12 @@ pub struct WindowEvent {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::run_daemon;
+pub use windows::{is_autostart_enabled, run_daemon, set_autostart_enabled};
 
 #[cfg(not(windows))]
 mod stub;
 #[cfg(not(windows))]
-pub use stub::run_daemon;
+pub use stub::{is_autostart_enabled, run_daemon, set_autostart_enabled};
 
 #[allow(dead_code)]
 pub fn launch_settings_subprocess(config_path: &std::path::Path) {

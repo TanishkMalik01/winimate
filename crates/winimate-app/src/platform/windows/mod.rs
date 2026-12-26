@@ -1,7 +1,10 @@
+mod autostart;
 mod capture;
 mod hide;
 mod hooks;
 mod overlay;
+
+pub use autostart::{is_autostart_enabled, set_autostart_enabled};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +34,7 @@ use crate::platform::{launch_settings_subprocess, EventKind};
 
 struct ActiveAnim {
     hwnd: isize,
+    tex_id: u64,
     effect: Box<dyn WindowEffect>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -193,6 +197,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
         log::warn!("Initial config save failed: {err}");
     }
     let mut last_cfg_bytes = std::fs::read(&config_path).ok();
+    let mut last_cfg_mtime = Config::file_mtime(&config_path);
     let trigger_path = config_path.with_file_name("preview.trigger");
 
     let mut overlay = OverlayWindow::new()?;
@@ -205,6 +210,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
     let mut last_events: HashMap<(isize, u8), Instant> = HashMap::new();
     let mut clock = AnimationClock::new();
     let mut seed_counter: u64 = 1;
+    let mut tex_counter: u64 = 1;
 
     // Tray icon & menu
     let menu = Menu::new();
@@ -258,7 +264,8 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                          active: &mut Vec<ActiveAnim>,
                          preview_drag: &mut Option<PreviewDrag>,
                          clock: &mut AnimationClock,
-                         seed_counter: &mut u64| {
+                         seed_counter: &mut u64,
+                         tex_counter: &mut u64| {
         let (ox, oy) = overlay.origin();
         let (vw, vh) = overlay.size();
         let pw = 540u32;
@@ -274,11 +281,13 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
             1.0,
         );
         *seed_counter = seed_counter.wrapping_add(1);
+        *tex_counter = tex_counter.wrapping_add(1);
         let style = config.effective_style();
         let effect = create_effect(style, phase, rect, config, *seed_counter);
         active.retain(|a| a.hwnd != -1);
         active.push(ActiveAnim {
             hwnd: -1,
+            tex_id: *tex_counter,
             effect,
             _texture: texture,
             view,
@@ -297,6 +306,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
     };
 
     while running {
+        let frame_start = Instant::now();
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -312,11 +322,11 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
             } else if id == settings_item.id() {
                 launch_settings_subprocess(&config_path);
             } else if id == test_close_item.id() {
-                spawn_preview(&overlay, &config, Phase::Close, &mut active, &mut preview_drag, &mut clock, &mut seed_counter);
+                spawn_preview(&overlay, &config, Phase::Close, &mut active, &mut preview_drag, &mut clock, &mut seed_counter, &mut tex_counter);
             } else if id == test_open_item.id() {
-                spawn_preview(&overlay, &config, Phase::Open, &mut active, &mut preview_drag, &mut clock, &mut seed_counter);
+                spawn_preview(&overlay, &config, Phase::Open, &mut active, &mut preview_drag, &mut clock, &mut seed_counter, &mut tex_counter);
             } else if id == test_drag_item.id() {
-                spawn_preview(&overlay, &config, Phase::Move, &mut active, &mut preview_drag, &mut clock, &mut seed_counter);
+                spawn_preview(&overlay, &config, Phase::Move, &mut active, &mut preview_drag, &mut clock, &mut seed_counter, &mut tex_counter);
             } else if id == toggle_item.id() {
                 config.enabled = !config.enabled;
                 sync_tray(&config, &toggle_item, &cloth_item, &swarm_item, &smoke_item, &burn_item);
@@ -324,6 +334,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                     log::warn!("Config save failed: {err}");
                 }
                 last_cfg_bytes = std::fs::read(&config_path).ok();
+                last_cfg_mtime = Config::file_mtime(&config_path);
             } else {
                 let next_style = if id == cloth_item.id() {
                     Some(EffectStyle::Cloth)
@@ -343,11 +354,12 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                         log::warn!("Config save failed: {err}");
                     }
                     last_cfg_bytes = std::fs::read(&config_path).ok();
+                    last_cfg_mtime = Config::file_mtime(&config_path);
                 }
             }
         }
 
-        // Hot-reload config.toml by content bytes and handle preview triggers.
+        // Hot-reload config.toml only when mtime changes, and handle preview triggers.
         if last_cfg_check.elapsed() >= Duration::from_millis(180) {
             last_cfg_check = Instant::now();
             if trigger_path.exists() {
@@ -355,6 +367,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                 let _ = std::fs::remove_file(&trigger_path);
                 config = Config::load_or_default(&config_path);
                 last_cfg_bytes = std::fs::read(&config_path).ok();
+                last_cfg_mtime = Config::file_mtime(&config_path);
                 cache.set_budget_mb(config.snapshot_cache_mb);
                 sync_tray(&config, &toggle_item, &cloth_item, &swarm_item, &smoke_item, &burn_item);
                 let phase = match mode.trim().to_ascii_lowercase().as_str() {
@@ -362,13 +375,19 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                     "drag" => Phase::Move,
                     _ => Phase::Close,
                 };
-                spawn_preview(&overlay, &config, phase, &mut active, &mut preview_drag, &mut clock, &mut seed_counter);
-            } else if let Ok(cur_bytes) = std::fs::read(&config_path) {
-                if last_cfg_bytes.as_deref() != Some(cur_bytes.as_slice()) {
-                    last_cfg_bytes = Some(cur_bytes);
-                    config = Config::load_or_default(&config_path);
-                    cache.set_budget_mb(config.snapshot_cache_mb);
-                    sync_tray(&config, &toggle_item, &cloth_item, &swarm_item, &smoke_item, &burn_item);
+                spawn_preview(&overlay, &config, phase, &mut active, &mut preview_drag, &mut clock, &mut seed_counter, &mut tex_counter);
+            } else {
+                let mtime = Config::file_mtime(&config_path);
+                if mtime != last_cfg_mtime {
+                    last_cfg_mtime = mtime;
+                    if let Ok(cur_bytes) = std::fs::read(&config_path) {
+                        if last_cfg_bytes.as_deref() != Some(cur_bytes.as_slice()) {
+                            last_cfg_bytes = Some(cur_bytes);
+                            config = Config::load_or_default(&config_path);
+                            cache.set_budget_mb(config.snapshot_cache_mb);
+                            sync_tray(&config, &toggle_item, &cloth_item, &swarm_item, &smoke_item, &burn_item);
+                        }
+                    }
                 }
             }
         }
@@ -478,6 +497,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                     };
 
                     seed_counter = seed_counter.wrapping_add(1);
+                    tex_counter = tex_counter.wrapping_add(1);
                     let seed = seed_counter
                         ^ (ev.hwnd as u64)
                         ^ Instant::now().elapsed().as_nanos() as u64;
@@ -485,6 +505,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                     active.retain(|a| a.hwnd != ev.hwnd);
                     active.push(ActiveAnim {
                         hwnd: ev.hwnd,
+                        tex_id: tex_counter,
                         effect,
                         _texture: texture,
                         view,
@@ -520,6 +541,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                     false
                 };
                 seed_counter = seed_counter.wrapping_add(1);
+                tex_counter = tex_counter.wrapping_add(1);
                 let seed = seed_counter
                     ^ (po.hwnd as u64)
                     ^ Instant::now().elapsed().as_nanos() as u64;
@@ -527,6 +549,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                 active.retain(|a| a.hwnd != po.hwnd);
                 active.push(ActiveAnim {
                     hwnd: po.hwnd,
+                    tex_id: tex_counter,
                     effect,
                     _texture: texture,
                     view,
@@ -558,18 +581,27 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
                 if resized && !ds.started_effect {
                     end_drag = true;
                 } else if !ds.started_effect && moved_from_start >= 6.0 {
-                    if let Some(snap) = capture_window(ds.hwnd).or_else(|| cache.get(ds.hwnd).cloned()) {
+                    // Prefer a fresh cached snapshot to avoid a PrintWindow hitch as the drag starts.
+                    let snap = cache
+                        .get(ds.hwnd)
+                        .filter(|s| s.captured_at.elapsed() < Duration::from_secs(3))
+                        .cloned()
+                        .or_else(|| capture_window(ds.hwnd))
+                        .or_else(|| cache.get(ds.hwnd).cloned());
+                    if let Some(snap) = snap {
                         let texture = overlay
                             .renderer()
                             .upload_rgba_texture(snap.width, snap.height, &snap.pixels);
                         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                         seed_counter = seed_counter.wrapping_add(1);
+                        tex_counter = tex_counter.wrapping_add(1);
                         let seed = seed_counter ^ (ds.hwnd as u64);
                         let mut effect = create_effect(config.effective_style(), Phase::Move, cur_rect, &config, seed);
                         effect.on_move(cur_rect, dt);
                         active.retain(|a| a.hwnd != ds.hwnd);
                         active.push(ActiveAnim {
                             hwnd: ds.hwnd,
+                            tex_id: tex_counter,
                             effect,
                             _texture: texture,
                             view,
@@ -662,6 +694,7 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
             .iter()
             .map(|anim| DrawItem {
                 anim_id: anim.hwnd,
+                window_id: anim.tex_id,
                 dt_sec: dt,
                 dirty_origin,
                 frame: anim.effect.frame_data(vw, vh),
@@ -670,8 +703,18 @@ pub fn run_daemon(config_path: PathBuf, open_picker: bool) -> Result<(), String>
             .collect();
         overlay.present_rect(dirty, &items);
 
-        let budget = AnimationClock::frame_budget(config.fps_cap);
-        std::thread::sleep(budget.saturating_sub(Duration::from_millis(1)));
+        let effective_fps = if overlay.is_software_or_vm() {
+            config.fps_cap.min(60)
+        } else {
+            config.fps_cap
+        };
+        let budget = AnimationClock::frame_budget(effective_fps);
+        let elapsed = frame_start.elapsed();
+        if let Some(remaining) = budget.checked_sub(elapsed) {
+            if remaining > Duration::from_millis(1) {
+                std::thread::sleep(remaining - Duration::from_millis(1));
+            }
+        }
     }
 
     hider.restore_all();

@@ -1,7 +1,7 @@
 use std::ptr;
 
 use winimate_core::WindowRect;
-use winimate_render::{DrawItem, WinimateRenderer};
+use winimate_render::{DrawItem, SmokeQuality, WinimateRenderer};
 use windows::core::{w, HRESULT};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -19,6 +19,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const BUCKET_PX: u32 = 64;
 const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+
+fn is_software_or_vm_adapter(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let name = info.name.to_ascii_lowercase();
+    [
+        "microsoft basic render",
+        "llvmpipe",
+        "swiftshader",
+        "svga",
+        "vmware",
+        "virtualbox",
+        "qxl",
+        "virtio",
+        "parallels",
+        "red hat",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
 
 struct DibBuffer {
     hdc: HDC,
@@ -151,6 +172,7 @@ pub struct OverlayWindow {
     renderer: WinimateRenderer,
     target_format: wgpu::TextureFormat,
     swizzle_rb: bool,
+    is_software_or_vm: bool,
     offscreen: Option<OffscreenTarget>,
     visible: bool,
 }
@@ -188,6 +210,13 @@ impl OverlayWindow {
         .ok_or("No compatible GPU/software adapter for wgpu overlay")?;
 
         let info = adapter.get_info();
+        let is_software_or_vm = is_software_or_vm_adapter(&info);
+        let smoke_quality = if is_software_or_vm {
+            SmokeQuality::fast()
+        } else {
+            SmokeQuality::balanced()
+        };
+
         let bgra_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
         let (target_format, swizzle_rb) = if bgra_feats
             .allowed_usages
@@ -207,11 +236,15 @@ impl OverlayWindow {
                 .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
 
         log::info!(
-            "Overlay adapter: {} ({:?}), target={:?}, fluid_smoke={}",
+            "Overlay adapter: {} ({:?}, {:?}), target={:?}, fluid_smoke={}, vm_fast={}, smoke_grid={}, jacobi={}",
             info.name,
             info.backend,
+            info.device_type,
             target_format,
-            enable_float_fluid
+            enable_float_fluid,
+            is_software_or_vm,
+            smoke_quality.grid_max,
+            smoke_quality.jacobi_iters
         );
 
         let (device, queue) = pollster::block_on(adapter.request_device(
@@ -225,7 +258,8 @@ impl OverlayWindow {
         ))
         .map_err(|e| e.to_string())?;
 
-        let renderer = WinimateRenderer::new(device, queue, target_format, enable_float_fluid);
+        let renderer =
+            WinimateRenderer::new(device, queue, target_format, enable_float_fluid, smoke_quality);
 
         Ok(Self {
             hwnd,
@@ -233,9 +267,14 @@ impl OverlayWindow {
             renderer,
             target_format,
             swizzle_rb,
+            is_software_or_vm,
             offscreen: None,
             visible: false,
         })
+    }
+
+    pub fn is_software_or_vm(&self) -> bool {
+        self.is_software_or_vm
     }
 
     pub fn desktop_bounds(&self) -> WindowRect {
@@ -275,7 +314,7 @@ impl OverlayWindow {
         let needs_alloc = self
             .offscreen
             .as_ref()
-            .map(|t| t.width < w || t.height < h || t.width > w + 256 || t.height > h + 256)
+            .map(|t| t.width < w || t.height < h || t.width > w + 640 || t.height > h + 640)
             .unwrap_or(true);
         if needs_alloc {
             log::debug!("Resizing overlay offscreen target to {w}x{h}");
@@ -361,24 +400,31 @@ impl OverlayWindow {
 
         {
             let mapped = slice.get_mapped_range();
-            let row_bytes = (copy_w * 4) as usize;
-            let dib_stride = (target.dib.width * 4) as usize;
+            let row_px = copy_w as usize;
+            let row_bytes = row_px * 4;
+            let dib_stride_u32 = target.dib.width as usize;
+            let swizzle_rb = self.swizzle_rb;
             unsafe {
+                let dst_base = target.dib.bits as *mut u32;
                 for y in 0..copy_h as usize {
                     let src_off = y * padded_bpr as usize;
-                    let dst_off = y * dib_stride;
                     let src = &mapped[src_off..src_off + row_bytes];
-                    let dst = std::slice::from_raw_parts_mut(target.dib.bits.add(dst_off), row_bytes);
-                    dst.copy_from_slice(src);
-                    for px in dst.as_chunks_mut::<4>().0 {
-                        if self.swizzle_rb {
-                            px.swap(0, 2);
+                    let dst = std::slice::from_raw_parts_mut(dst_base.add(y * dib_stride_u32), row_px);
+                    for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+                        let a = s[3];
+                        if a == 0 {
+                            *d = 0;
+                        } else if !swizzle_rb && a == 255 {
+                            *d = u32::from_ne_bytes(*s);
+                        } else {
+                            // Strict premultiplied invariant required by Win32 AC_SRC_ALPHA.
+                            let (r, g, b) = if swizzle_rb {
+                                (s[0].min(a), s[1].min(a), s[2].min(a))
+                            } else {
+                                (s[2].min(a), s[1].min(a), s[0].min(a))
+                            };
+                            *d = u32::from_ne_bytes([b, g, r, a]);
                         }
-                        // Strict premultiplied invariant required by Win32 AC_SRC_ALPHA.
-                        let a = px[3];
-                        px[0] = px[0].min(a);
-                        px[1] = px[1].min(a);
-                        px[2] = px[2].min(a);
                     }
                 }
             }

@@ -80,7 +80,10 @@ fn fs_main(in: FsOut) -> @location(0) vec4<f32> {
     // Broad slow rolling folds + fine curling eddies + shredding tendrils (Hyprimate velocity.frag).
     let broad = curl_noise(vec3<f32>(world / extent * 1.45, elapsed * 0.35 + seed * 13.0));
     let fine = curl_noise(vec3<f32>(world / extent * 4.4 + vec2<f32>(19.0, 5.0), elapsed * 1.15 + seed * 7.0));
-    let tendril = curl_noise(vec3<f32>(world / extent * 8.6 + vec2<f32>(41.0, 13.0), elapsed * 1.85 + seed * 3.0));
+    var tendril = vec2<f32>(0.0);
+    if (dye > 0.01) {
+        tendril = curl_noise(vec3<f32>(world / extent * 8.6 + vec2<f32>(41.0, 13.0), elapsed * 1.85 + seed * 3.0));
+    }
 
     let stir = (0.35 + 1.35 * turbulence) * (0.45 + 0.9 * strength) * extent;
     v = v + dt * stir * (broad * 0.72 + fine * 0.55 + tendril * 0.25 * clamp(dye, 0.0, 1.0));

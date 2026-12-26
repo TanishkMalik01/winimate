@@ -65,6 +65,7 @@ struct SettingsApp {
     selected_metric: usize,
     last_metric_style: EffectStyle,
     runtime_metric: usize,
+    autostart_enabled: bool,
     exclude_input: String,
     status_note: String,
 }
@@ -80,6 +81,7 @@ impl SettingsApp {
             selected_metric: 0,
             last_metric_style: eff,
             runtime_metric: 0,
+            autostart_enabled: crate::platform::is_autostart_enabled(),
             exclude_input: String::new(),
             status_note: "Saved".to_string(),
         }
@@ -120,7 +122,7 @@ impl SettingsApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("winimate").font(FontId::proportional(14.0)).color(TEXT_PRIMARY).strong());
-                ui.label(RichText::new("v0.2.1").font(FontId::monospace(10.5)).color(TEXT_MUTED));
+                ui.label(RichText::new("v0.2.2").font(FontId::monospace(10.5)).color(TEXT_MUTED));
             });
         });
 
@@ -522,6 +524,32 @@ impl SettingsApp {
 
     fn render_runtime_page(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
+        section_header(ui, IconKind::Spark, "Startup");
+        let prev_auto = self.autostart_enabled;
+        toggle_row(
+            ui,
+            IconKind::Spark,
+            "Start winimate when Windows starts",
+            Some("Launches silently in the system tray when you sign in (HKCU Run key)."),
+            &mut self.autostart_enabled,
+        );
+        if self.autostart_enabled != prev_auto {
+            match crate::platform::set_autostart_enabled(self.autostart_enabled) {
+                Ok(()) => {
+                    self.status_note = if self.autostart_enabled {
+                        "Auto-start enabled".to_string()
+                    } else {
+                        "Auto-start disabled".to_string()
+                    };
+                }
+                Err(err) => {
+                    self.autostart_enabled = prev_auto;
+                    self.status_note = err;
+                }
+            }
+        }
+
+        ui.add_space(14.0);
         section_header(ui, IconKind::Gauge, "Performance & compatibility");
         changed |= toggle_row(
             ui,
@@ -548,7 +576,7 @@ impl SettingsApp {
                 min: 30.0,
                 max: 240.0,
                 step: 15.0,
-                hint: "Target frame pacing limit while an animation is playing (0% when idle).",
+                hint: "Target frame pacing limit while animating (auto-capped to 60 fps on VMs/software GPUs).",
             },
             MetricField {
                 label: "Snapshot cache",
@@ -578,6 +606,12 @@ impl SettingsApp {
                 ui.label(RichText::new("Config file").font(FontId::proportional(13.0)).color(TEXT_PRIMARY).strong());
                 ui.add_space(4.0);
                 ui.label(RichText::new(self.config_path.display().to_string()).font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                if let Ok(exe) = std::env::current_exe() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Executable").font(FontId::proportional(13.0)).color(TEXT_PRIMARY).strong());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(exe.display().to_string()).font(FontId::monospace(11.0)).color(TEXT_MUTED));
+                }
             });
         changed
     }

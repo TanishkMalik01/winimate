@@ -11,9 +11,38 @@ pub const SMOKE_PROJECT_WGSL: &str = include_str!("../shaders/smoke_project.wgsl
 pub const SMOKE_DYE_WGSL: &str = include_str!("../shaders/smoke_dye.wgsl");
 pub const SMOKE_COMPOSITE_WGSL: &str = include_str!("../shaders/smoke_composite.wgsl");
 
-const GRID_MAX: f32 = 144.0;
-const JACOBI_ITERS: usize = 14;
 const NOISE_SIZE: u32 = 32;
+
+/// Fluid solver quality preset. Automatically dialed down on software/VM adapters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmokeQuality {
+    pub grid_max: u32,
+    pub jacobi_iters: usize,
+}
+
+impl SmokeQuality {
+    /// Smooth hardware GPU preset (96 px max grid, 8 Jacobi iterations).
+    pub const fn balanced() -> Self {
+        Self {
+            grid_max: 96,
+            jacobi_iters: 8,
+        }
+    }
+
+    /// Lightweight preset for software rasterizers (WARP) and virtualized VM GPUs.
+    pub const fn fast() -> Self {
+        Self {
+            grid_max: 64,
+            jacobi_iters: 5,
+        }
+    }
+}
+
+impl Default for SmokeQuality {
+    fn default() -> Self {
+        Self::balanced()
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -78,7 +107,7 @@ impl FieldTex {
     }
 }
 
-pub struct SmokeFluidState {
+struct SmokeFluidState {
     w: u32,
     h: u32,
     vel: [FieldTex; 2],
@@ -86,56 +115,233 @@ pub struct SmokeFluidState {
     age: [FieldTex; 2],
     pressure: [FieldTex; 2],
     div: FieldTex,
+    ubuf: wgpu::Buffer,
+    vel_bg: [wgpu::BindGroup; 2],
+    div_bg: wgpu::BindGroup,
+    pres_bg: [wgpu::BindGroup; 2],
+    proj_bg: [wgpu::BindGroup; 2],
+    dye_bg: [wgpu::BindGroup; 2],
+    comp_bg: [wgpu::BindGroup; 2],
+    window_id: u64,
+    dye_idx: usize,
     prev_smoke: f32,
     last_seed: f32,
     needs_clear: bool,
 }
 
 impl SmokeFluidState {
-    fn new(device: &wgpu::Device, domain_w: f32, domain_h: f32, seed: f32) -> Self {
-        let (w, h) = choose_grid(domain_w, domain_h);
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        renderer: &SmokeFluidRenderer,
+        domain_w: f32,
+        domain_h: f32,
+        seed: f32,
+        window_id: u64,
+        window_view: &wgpu::TextureView,
+    ) -> Self {
+        let (w, h) = choose_grid(domain_w, domain_h, renderer.quality.grid_max);
+        let vel = [
+            FieldTex::new(device, "smoke_vel_0", w, h),
+            FieldTex::new(device, "smoke_vel_1", w, h),
+        ];
+        let dye = [
+            FieldTex::new(device, "smoke_dye_0", w, h),
+            FieldTex::new(device, "smoke_dye_1", w, h),
+        ];
+        let age = [
+            FieldTex::new(device, "smoke_age_0", w, h),
+            FieldTex::new(device, "smoke_age_1", w, h),
+        ];
+        let pressure = [
+            FieldTex::new(device, "smoke_pres_0", w, h),
+            FieldTex::new(device, "smoke_pres_1", w, h),
+        ];
+        let div = FieldTex::new(device, "smoke_div", w, h);
+
+        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("smoke_uniforms"),
+            contents: bytemuck::bytes_of(&SmokeUniforms::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let make_vel_bg = |slot: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_vel_bg"),
+                layout: &renderer.vel_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[0].view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&renderer.noise_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                ],
+            })
+        };
+        let vel_bg = [make_vel_bg(0), make_vel_bg(1)];
+
+        let div_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smoke_div_bg"),
+            layout: &renderer.div_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[1].view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+            ],
+        });
+
+        let make_pres_bg = |slot: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_pres_bg"),
+                layout: &renderer.pres_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pressure[slot].view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&div.view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                ],
+            })
+        };
+        let pres_bg = [make_pres_bg(0), make_pres_bg(1)];
+
+        let make_proj_bg = |slot: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_proj_bg"),
+                layout: &renderer.proj_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vel[1].view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&pressure[slot].view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.sampler) },
+                ],
+            })
+        };
+        let proj_bg = [make_proj_bg(0), make_proj_bg(1)];
+
+        let dye_bg = build_dye_bgs(
+            device,
+            &renderer.dye_bgl,
+            &renderer.noise_view,
+            &renderer.sampler,
+            &ubuf,
+            &vel[0].view,
+            &dye,
+            &age,
+            window_view,
+        );
+        let comp_bg = build_comp_bgs(
+            device,
+            &renderer.comp_bgl,
+            &renderer.noise_view,
+            &renderer.sampler,
+            &ubuf,
+            &vel[0].view,
+            &dye,
+            &age,
+            window_view,
+        );
+
         Self {
             w,
             h,
-            vel: [
-                FieldTex::new(device, "smoke_vel_0", w, h),
-                FieldTex::new(device, "smoke_vel_1", w, h),
-            ],
-            dye: [
-                FieldTex::new(device, "smoke_dye_0", w, h),
-                FieldTex::new(device, "smoke_dye_1", w, h),
-            ],
-            age: [
-                FieldTex::new(device, "smoke_age_0", w, h),
-                FieldTex::new(device, "smoke_age_1", w, h),
-            ],
-            pressure: [
-                FieldTex::new(device, "smoke_pres_0", w, h),
-                FieldTex::new(device, "smoke_pres_1", w, h),
-            ],
-            div: FieldTex::new(device, "smoke_div", w, h),
+            vel,
+            dye,
+            age,
+            pressure,
+            div,
+            ubuf,
+            vel_bg,
+            div_bg,
+            pres_bg,
+            proj_bg,
+            dye_bg,
+            comp_bg,
+            window_id,
+            dye_idx: 0,
             prev_smoke: 0.0,
             last_seed: seed,
             needs_clear: true,
         }
     }
 
-    fn matches(&self, domain_w: f32, domain_h: f32, seed: f32, elapsed: f32) -> bool {
-        let (w, h) = choose_grid(domain_w, domain_h);
+    fn matches(&self, domain_w: f32, domain_h: f32, seed: f32, elapsed: f32, grid_max: u32) -> bool {
+        let (w, h) = choose_grid(domain_w, domain_h, grid_max);
         self.w == w && self.h == h && (self.last_seed - seed).abs() < 1e-4 && elapsed >= 0.001
     }
 }
 
-fn choose_grid(domain_w: f32, domain_h: f32) -> (u32, u32) {
+#[allow(clippy::too_many_arguments)]
+fn build_dye_bgs(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    noise_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    ubuf: &wgpu::Buffer,
+    vel0: &wgpu::TextureView,
+    dye: &[FieldTex; 2],
+    age: &[FieldTex; 2],
+    window_view: &wgpu::TextureView,
+) -> [wgpu::BindGroup; 2] {
+    let make = |slot: usize| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smoke_dye_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(vel0) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(window_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(noise_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    };
+    [make(0), make(1)]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_comp_bgs(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    noise_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    ubuf: &wgpu::Buffer,
+    vel0: &wgpu::TextureView,
+    dye: &[FieldTex; 2],
+    age: &[FieldTex; 2],
+    window_view: &wgpu::TextureView,
+) -> [wgpu::BindGroup; 2] {
+    let make = |slot: usize| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smoke_comp_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(window_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dye[slot].view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(vel0) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&age[slot].view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(noise_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    };
+    [make(0), make(1)]
+}
+
+fn choose_grid(domain_w: f32, domain_h: f32, grid_max: u32) -> (u32, u32) {
+    let gm = grid_max.max(48) as f32;
     let dw = domain_w.max(64.0);
     let dh = domain_h.max(64.0);
     if dw >= dh {
-        let w = GRID_MAX as u32;
-        let h = ((GRID_MAX * dh / dw).round() as u32).clamp(32, GRID_MAX as u32);
+        let w = gm as u32;
+        let h = ((gm * dh / dw).round() as u32).clamp(24, gm as u32);
         (w, h)
     } else {
-        let h = GRID_MAX as u32;
-        let w = ((GRID_MAX * dw / dh).round() as u32).clamp(32, GRID_MAX as u32);
+        let h = gm as u32;
+        let w = ((gm * dw / dh).round() as u32).clamp(24, gm as u32);
         (w, h)
     }
 }
@@ -201,6 +407,7 @@ pub struct PreparedSmokeDraw {
 }
 
 pub struct SmokeFluidRenderer {
+    quality: SmokeQuality,
     noise_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     vel_bgl: wgpu::BindGroupLayout,
@@ -319,7 +526,12 @@ fn float_target() -> wgpu::ColorTargetState {
 }
 
 impl SmokeFluidRenderer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, overlay_format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlay_format: wgpu::TextureFormat,
+        quality: SmokeQuality,
+    ) -> Self {
         let noise_view = build_noise_3d(device, queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("smoke_linear_sampler"),
@@ -451,6 +663,7 @@ impl SmokeFluidRenderer {
         );
 
         Self {
+            quality,
             noise_view,
             sampler,
             vel_bgl,
@@ -469,6 +682,10 @@ impl SmokeFluidRenderer {
         }
     }
 
+    pub fn quality(&self) -> SmokeQuality {
+        self.quality
+    }
+
     pub fn composite_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.comp_pipe
     }
@@ -480,6 +697,7 @@ impl SmokeFluidRenderer {
 
 pub struct SmokeStepInput<'a> {
     pub anim_id: isize,
+    pub window_id: u64,
     pub dt_sec: f32,
     pub dirty_origin: [f32; 2],
     pub base_uniforms: EffectUniforms,
@@ -490,11 +708,13 @@ impl SmokeFluidRenderer {
     pub fn step(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input: SmokeStepInput<'_>,
     ) -> PreparedSmokeDraw {
         let SmokeStepInput {
             anim_id,
+            window_id,
             dt_sec,
             dirty_origin,
             base_uniforms,
@@ -505,37 +725,60 @@ impl SmokeFluidRenderer {
         let seed = base_uniforms.timing[3];
         let elapsed = base_uniforms.timing[1];
         let cur_smoke = base_uniforms.style_b[1];
+        let grid_max = self.quality.grid_max;
+        let jacobi_iters = self.quality.jacobi_iters;
 
         let needs_new = self
             .states
             .get(&anim_id)
-            .map(|s| !s.matches(domain_w, domain_h, seed, elapsed))
+            .map(|s| !s.matches(domain_w, domain_h, seed, elapsed, grid_max))
             .unwrap_or(true);
         if needs_new {
-            self.states
-                .insert(anim_id, SmokeFluidState::new(device, domain_w, domain_h, seed));
+            let st = SmokeFluidState::new(device, self, domain_w, domain_h, seed, window_id, window_view);
+            self.states.insert(anim_id, st);
         }
 
         let state = self.states.get_mut(&anim_id).expect("smoke state inserted");
+        if state.window_id != window_id {
+            state.dye_bg = build_dye_bgs(
+                device,
+                &self.dye_bgl,
+                &self.noise_view,
+                &self.sampler,
+                &state.ubuf,
+                &state.vel[0].view,
+                &state.dye,
+                &state.age,
+                window_view,
+            );
+            state.comp_bg = build_comp_bgs(
+                device,
+                &self.comp_bgl,
+                &self.noise_view,
+                &self.sampler,
+                &state.ubuf,
+                &state.vel[0].view,
+                &state.dye,
+                &state.age,
+                window_view,
+            );
+            state.window_id = window_id;
+        }
+
         let prev_smoke = if state.needs_clear { 0.0 } else { state.prev_smoke };
         let su = SmokeUniforms::from_effect(base_uniforms, dt_sec, prev_smoke, state.w, state.h, dirty_origin);
-        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("smoke_uniforms"),
-            contents: bytemuck::bytes_of(&su),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        queue.write_buffer(&state.ubuf, 0, bytemuck::bytes_of(&su));
+
+        let read_dye = state.dye_idx;
+        let write_dye = 1 - read_dye;
 
         if state.needs_clear {
+            // Only clear the 4 buffers sampled on frame 0; the remaining outputs are overwritten.
             for target in [
                 &state.vel[0].view,
-                &state.vel[1].view,
-                &state.dye[0].view,
-                &state.dye[1].view,
-                &state.age[0].view,
-                &state.age[1].view,
+                &state.dye[read_dye].view,
+                &state.age[read_dye].view,
                 &state.pressure[0].view,
-                &state.pressure[1].view,
-                &state.div.view,
             ] {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("smoke_clear"),
@@ -556,81 +799,29 @@ impl SmokeFluidRenderer {
         }
 
         // 1. Velocity advection + curl turbulence + buoyancy + vorticity confinement.
-        let vel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke_vel_bg"),
-            layout: &self.vel_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state.vel[0].view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&state.dye[0].view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&state.age[0].view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.noise_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        run_fs_pass(encoder, "smoke_vel_pass", &state.vel[1].view, &self.vel_pipe, &vel_bg);
+        run_fs_pass(encoder, "smoke_vel_pass", &state.vel[1].view, &self.vel_pipe, &state.vel_bg[read_dye]);
 
         // 2. Divergence.
-        let div_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke_div_bg"),
-            layout: &self.div_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state.vel[1].view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        run_fs_pass(encoder, "smoke_div_pass", &state.div.view, &self.div_pipe, &div_bg);
+        run_fs_pass(encoder, "smoke_div_pass", &state.div.view, &self.div_pipe, &state.div_bg);
 
-        // 3. Jacobi pressure solve.
-        for _ in 0..JACOBI_ITERS {
-            let p_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("smoke_pres_bg"),
-                layout: &self.pres_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state.pressure[0].view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&state.div.view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            run_fs_pass(encoder, "smoke_pres_pass", &state.pressure[1].view, &self.pres_pipe, &p_bg);
-            state.pressure.swap(0, 1);
+        // 3. Jacobi pressure solve using ping-pong cached bind groups (zero per-frame allocations).
+        let mut p_idx = 0usize;
+        for _ in 0..jacobi_iters {
+            let p_dst = 1 - p_idx;
+            run_fs_pass(encoder, "smoke_pres_pass", &state.pressure[p_dst].view, &self.pres_pipe, &state.pres_bg[p_idx]);
+            p_idx = p_dst;
         }
 
         // 4. Incompressible projection -> vel[0].
-        let proj_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke_proj_bg"),
-            layout: &self.proj_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state.vel[1].view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&state.pressure[0].view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        run_fs_pass(encoder, "smoke_proj_pass", &state.vel[0].view, &self.proj_pipe, &proj_bg);
+        run_fs_pass(encoder, "smoke_proj_pass", &state.vel[0].view, &self.proj_pipe, &state.proj_bg[p_idx]);
 
         // 5. MacCormack dye + age advection seeded directly from the window snapshot.
-        let dye_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke_dye_bg"),
-            layout: &self.dye_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&state.vel[0].view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&state.dye[0].view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&state.age[0].view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(window_view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.noise_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smoke_dye_pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &state.dye[1].view,
+                        view: &state.dye[write_dye].view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -638,7 +829,7 @@ impl SmokeFluidRenderer {
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &state.age[1].view,
+                        view: &state.age[write_dye].view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -651,28 +842,15 @@ impl SmokeFluidRenderer {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.dye_pipe);
-            pass.set_bind_group(0, &dye_bg, &[]);
+            pass.set_bind_group(0, &state.dye_bg[read_dye], &[]);
             pass.draw(0..3, 0..1);
         }
-        state.dye.swap(0, 1);
-        state.age.swap(0, 1);
+        state.dye_idx = write_dye;
         state.prev_smoke = cur_smoke;
 
-        let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke_comp_bg"),
-            layout: &self.comp_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(window_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&state.dye[0].view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&state.vel[0].view) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&state.age[0].view) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.noise_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-
-        PreparedSmokeDraw { bind_group: comp_bg }
+        PreparedSmokeDraw {
+            bind_group: state.comp_bg[write_dye].clone(),
+        }
     }
 }
 

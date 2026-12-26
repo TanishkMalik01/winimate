@@ -5,7 +5,7 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use winimate_core::{EffectFrameData, EffectUniforms, MeshVertex, ParticleInstance, ShaderKind};
 
-use crate::smoke_fluid::{PreparedSmokeDraw, SmokeFluidRenderer, SmokeStepInput};
+use crate::smoke_fluid::{PreparedSmokeDraw, SmokeFluidRenderer, SmokeQuality, SmokeStepInput};
 
 pub struct ShaderSources;
 
@@ -52,6 +52,7 @@ struct StylePipelines {
 /// GPU draw input pairing one active window effect frame with its uploaded texture view.
 pub struct DrawItem<'a> {
     pub anim_id: isize,
+    pub window_id: u64,
     pub dt_sec: f32,
     pub dirty_origin: [f32; 2],
     pub frame: EffectFrameData<'a>,
@@ -76,6 +77,7 @@ impl WinimateRenderer {
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
         enable_float_fluid: bool,
+        smoke_quality: SmokeQuality,
     ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("winimate_bind_group_layout"),
@@ -244,7 +246,8 @@ impl WinimateRenderer {
             pipelines.insert(kind, StylePipelines { mesh, particle });
         }
 
-        let smoke_fluid = enable_float_fluid.then(|| SmokeFluidRenderer::new(&device, &queue, format));
+        let smoke_fluid =
+            enable_float_fluid.then(|| SmokeFluidRenderer::new(&device, &queue, format, smoke_quality));
 
         Self {
             device,
@@ -340,9 +343,11 @@ impl WinimateRenderer {
                 if let Some(ref mut fluid) = self.smoke_fluid {
                     let smoke_draw = fluid.step(
                         &self.device,
+                        &self.queue,
                         encoder,
                         SmokeStepInput {
                             anim_id: item.anim_id,
+                            window_id: item.window_id,
                             dt_sec: item.dt_sec,
                             dirty_origin: item.dirty_origin,
                             base_uniforms: item.frame.uniforms,

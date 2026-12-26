@@ -87,6 +87,12 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let within = wuv.x >= 0.0 && wuv.x <= 1.0 && wuv.y >= 0.0 && wuv.y <= 1.0;
     let extent = max(min(u.window_rect.z, u.window_rect.w), 64.0);
 
+    // Sample dye first and early-exit on completely empty transparent pixels outside the window.
+    let dye = textureSampleLevel(u_dye, lin_samp, guv, 0.0);
+    if (dye.a <= 0.002 && !within) {
+        return vec4<f32>(0.0);
+    }
+
     // Solid unraveling window layer (Close) or soft moving body veil (Move).
     var solid = vec4<f32>(0.0);
     if (within && closing) {
@@ -104,11 +110,11 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         solid = vec4<f32>(clamp(texel_win.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
     }
 
-    // Lit, self-shadowed billowing smoke composite matching Hyprimate `smoke.frag`.
-    let dye = textureSampleLevel(u_dye, lin_samp, guv, 0.0);
+    // Lit, self-shadowed billowing smoke composite tuned for crisp visuals with fewer taps.
     var smoke = vec4<f32>(0.0);
-    let fluid = textureSampleLevel(u_vel, lin_samp, guv, 0.0).xy;
+    var fluid = vec2<f32>(0.0);
     if (dye.a > 0.002) {
+        fluid = textureSampleLevel(u_vel, lin_samp, guv, 0.0).xy;
         let tap = 1.5 * texel;
         let grad = vec2<f32>(
             dye_at(guv + vec2<f32>(tap.x, 0.0)) - dye_at(guv - vec2<f32>(tap.x, 0.0)),
@@ -119,18 +125,17 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let diffuse = max(dot(normal, light), 0.0);
         var occ = 0.0;
         let ldir = normalize(vec2<f32>(-0.38, -0.72));
-        for (var i = 1; i <= 6; i = i + 1) {
-            occ = occ + dye_at(guv + ldir * texel * f32(i * i) * 1.6);
+        for (var i = 1; i <= 4; i = i + 1) {
+            occ = occ + dye_at(guv + ldir * texel * f32(i * i) * 2.4);
         }
         let thickness = 0.5 + 0.75 * density_cfg;
-        let shadow = exp(-occ * 0.36 * thickness);
+        let shadow = exp(-occ * 0.50 * thickness);
 
-        var fibres = 0.0;
-        for (var i = 0; i < 4; i = i + 1) {
-            let q = (in.world_px - fluid * (0.03 * f32(i))) / extent * 10.0;
-            fibres = fibres + noise3(vec3<f32>(q, elapsed * 0.35 + seed * 5.0));
-        }
-        fibres = smoothstep(0.22, 0.78, fibres * 0.25);
+        let q0 = in.world_px / extent * 10.0;
+        let q1 = (in.world_px - fluid * 0.05) / extent * 10.0;
+        var fibres = noise3(vec3<f32>(q0, elapsed * 0.35 + seed * 5.0))
+                   + noise3(vec3<f32>(q1, elapsed * 0.35 + seed * 5.0));
+        fibres = smoothstep(0.22, 0.78, fibres * 0.5);
         let thin = 1.0 - smoothstep(0.15, 1.3, dye.a);
         let lifetime = 0.55 + 0.65 * trail;
         let aged = smoothstep(0.3, 0.9, textureSampleLevel(u_age, lin_samp, guv, 0.0).r / max(dye.a, 0.001) / max(lifetime, 0.05));
@@ -138,7 +143,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 
         // Feather raggedly near fluid domain borders so no rectangle edge ever shows.
         let edge_px = min(guv, vec2<f32>(1.0) - guv) * u.domain.zw;
-        let band = max(0.12 * min(u.domain.z, u.domain.w), 56.0);
+        let band = max(0.10 * min(u.domain.z, u.domain.w), 40.0);
         let ragged = noise3(vec3<f32>(in.world_px / extent * 2.3 + vec2<f32>(31.0), elapsed * 0.3 + seed * 3.0)) * 0.7
                    + noise3(vec3<f32>(in.world_px / extent * 6.1 + vec2<f32>(47.0), elapsed * 0.5 + seed * 7.0)) * 0.3;
         let reach = band * (0.15 + 1.15 * ragged);
